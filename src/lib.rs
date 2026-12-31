@@ -21,3 +21,4 @@ pub mod sqlite;
 pub mod starter;
 pub mod store;
 pub mod vectric;
+pub mod vtdb;
