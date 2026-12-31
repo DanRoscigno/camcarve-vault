@@ -15,7 +15,7 @@ static COUNTER: AtomicU64 = AtomicU64::new(0);
 
 /// The temporary file a save writes first: hidden (so folder listings skip it), in the same
 /// folder (so the rename stays on one filesystem), ending in `.tmp`. The nanosecond stamp and a
-/// counter keep two saves apart; wasip2 has no pids.
+/// counter keep two saves apart.
 fn temp_path(path: &Path) -> PathBuf {
     let stamp = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_nanos()).unwrap_or_default();
     let n = COUNTER.fetch_add(1, Ordering::Relaxed);
@@ -69,7 +69,7 @@ pub fn write_text(path: &Path, text: &str) -> Result<(), String> {
         f.sync_all()?;
         drop(f);
         if let Ok(meta) = std::fs::metadata(path) {
-            // Best effort: some filesystems (and WASI) can't set permissions.
+            // Best effort: some filesystems can't set permissions.
             let _ = std::fs::set_permissions(&tmp, meta.permissions());
         }
         std::fs::rename(&tmp, path)

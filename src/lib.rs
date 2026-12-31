@@ -7,7 +7,7 @@
 //! job can be cut from, with their categories, thicknesses, warnings and what each cuts like.
 //! the Vault manages both and reports where they disagree. SolidCraft Routing (SolidCraft's ROUTING
 //! tab, github.com/CAMCarve/routing) reads and writes these files; this tool manages them without
-//! SolidCraft, on its own or on a server, and compiles to a WASI component for the same.
+//! SolidCraft, on its own or on a server.
 
 pub mod coherence;
 pub mod db;
@@ -16,8 +16,6 @@ pub mod links;
 pub mod machines;
 pub mod materials;
 pub mod ops;
-// The web UI server needs TCP sockets, which wasm32-wasip2 has no way to open; it is native-only.
-#[cfg(not(target_arch = "wasm32"))]
 pub mod server;
 pub mod sqlite;
 pub mod starter;

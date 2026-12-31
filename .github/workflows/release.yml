@@ -1,7 +1,7 @@
 name: Release
 
 # Push a tag vX.Y.Z to release CAMCarve Vault: the tests run on Linux, macOS and Windows, then the CLI
-# and the web UI are built for each, plus the CLI as a WASI component, and all of it is
+# and the web UI are built for each, and all of it is
 # published as a release of this repository with a SHA256SUMS file.
 #
 # The tag must match the version in Cargo.toml, and CHANGELOG.md must have a section
@@ -79,7 +79,6 @@ jobs:
           - { target: aarch64-apple-darwin, os: macos-latest }
           - { target: x86_64-apple-darwin, os: macos-latest }
           - { target: x86_64-pc-windows-msvc, os: windows-latest }
-          - { target: wasm32-wasip2, os: ubuntu-latest }
     runs-on: ${{ matrix.os }}
     env:
       VERSION: ${{ needs.version.outputs.version }}
@@ -97,22 +96,12 @@ jobs:
           key: ${{ matrix.target }}
 
       - name: Build
-        run: |
-          if [ "$TARGET" = wasm32-wasip2 ]; then
-            # The web UI needs sockets, so the component is the CLI alone.
-            cargo build --release --locked --target "$TARGET" --bin camcarve-vault
-          else
-            cargo build --release --locked --target "$TARGET"
-          fi
+        run: cargo build --release --locked --target "$TARGET"
 
       - name: Package
         run: |
           mkdir -p out
           bin="target/$TARGET/release"
-          if [ "$TARGET" = wasm32-wasip2 ]; then
-            cp "$bin/camcarve-vault.wasm" "out/camcarve-vault-$VERSION.wasm"
-            exit 0
-          fi
           name="camcarve-vault-$VERSION-$TARGET"
           mkdir "$name"
           cp README.md LICENSE NOTICE CHANGELOG.md "$name/"
@@ -125,7 +114,7 @@ jobs:
           fi
 
       - name: Check the build runs
-        if: matrix.target != 'wasm32-wasip2' && matrix.target != 'x86_64-apple-darwin'
+        if: matrix.target != 'x86_64-apple-darwin'
         run: |
           "target/$TARGET/release/camcarve-vault" init smoke.json
           "target/$TARGET/release/camcarve-vault" check smoke.json
