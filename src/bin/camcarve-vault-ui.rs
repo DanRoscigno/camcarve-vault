@@ -2,11 +2,7 @@
 //!
 //! FOLDER is the directory of database files to manage (default: the current directory).
 //! PORT defaults to 8717. The browser opens itself; the server binds to 127.0.0.1 only.
-//!
-//! Native only: wasm32-wasip2 has no sockets and no browser, and the build sweeps this file up
-//! anyway — there the CLI (`camcarve-vault`) is the whole product.
 
-#[cfg(not(target_arch = "wasm32"))]
 fn main() -> std::process::ExitCode {
     use std::path::PathBuf;
     use std::process::ExitCode;
@@ -45,10 +41,4 @@ fn main() -> std::process::ExitCode {
         return ExitCode::FAILURE;
     }
     ExitCode::SUCCESS
-}
-
-#[cfg(target_arch = "wasm32")]
-fn main() {
-    eprintln!("camcarve-vault-ui is the native web UI; on wasm, use the `camcarve-vault` CLI");
-    std::process::exit(1);
 }

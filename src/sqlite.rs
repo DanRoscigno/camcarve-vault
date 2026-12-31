@@ -1,6 +1,6 @@
 //! A small read-only SQLite reader: enough to read every row of a table from a database file
-//! held in memory. Vectric's tool databases (.vtdb) are SQLite files, and the Vault builds for
-//! wasm32-wasip2 with no C toolchain, so it reads the file format itself instead of linking
+//! held in memory. Vectric's tool databases (.vtdb) are SQLite files; this reader predates the
+//! fork's move to native-only builds, and reads the file format itself instead of linking
 //! SQLite. It follows <https://www.sqlite.org/fileformat2.html>: table b-trees, records, and
 //! overflow pages. Index b-trees, the WAL and writing are not needed and not supported.
 //!

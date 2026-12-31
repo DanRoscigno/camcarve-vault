@@ -17,22 +17,14 @@ makes a database with the tools.
 
 ## Build
 
-Rust 1.100+, two lines:
+Rust 1.100+:
 
 ```sh
-cargo build --release                 # native binary: target/release/camcarve-vault
-cargo build --release --target wasm32-wasip2
-cp target/wasm32-wasip2/release/camcarve-vault.wasm dist/camcarve-vault.wasm
+cargo build --release                 # target/release/camcarve-vault and camcarve-vault-ui
 ```
 
-Rust ≥ 1.100's `wasm32-wasip2` emits a WebAssembly *component* directly — there is no separate
-componentize step. Run the component with any WASI 0.2.2+ runtime:
-
-```sh
-wasmtime run --dir . dist/camcarve-vault.wasm init shop.json
-```
-
-(`--dir .` preopens the working directory; that is the sandbox's rule, not this tool's.)
+This fork builds native binaries only: the upstream WebAssembly (WASI) build is dropped, so the
+Vault can link the real SQLite library to edit Vectric tool databases.
 
 Three dependencies: `serde`, `serde_json`, and `getrandom` for new ids.
 
@@ -77,8 +69,7 @@ In the browser:
   load the current version.
 
 The UI is one HTML file served by a std-only HTTP server — no web framework, no npm, no CDN. It
-goes through the same `ops` the CLI uses, so the two can never disagree about what is valid. It
-is native-only; the wasm build keeps the CLI, since wasm has no sockets to serve.
+goes through the same `ops` the CLI uses, so the two can never disagree about what is valid.
 
 ## Use
 
@@ -255,8 +246,7 @@ What comes over:
 
 What doesn't, and is listed after the import: form tools and diamond drags (the Vault has no tool kind for
 them; SolidCraft Routing's Quick Engrave cuts a diamond drag with a V-bit), cutting rows missing a feed, speed or pass depth, and repeated tool numbers. A row
-with no stepover gets 0.4. The Vault reads the SQLite file itself (`src/sqlite.rs`, read-only), so
-the wasm build imports too.
+with no stepover gets 0.4. The Vault reads the SQLite file itself (`src/sqlite.rs`, read-only).
 
 ## Guarantees
 
@@ -353,7 +343,7 @@ real sockets, cross-site and oversized requests and stale saves included.
 Push a tag `vX.Y.Z` matching `Cargo.toml`'s version, with a `## X.Y.Z` section in
 `CHANGELOG.md` (its release notes). `.github/workflows/release.yml` tests on Linux, macOS and
 Windows, then publishes `camcarve-vault` and `camcarve-vault-ui` for Linux (x86_64), macOS (Apple silicon and
-Intel) and Windows (x86_64), the CLI as `camcarve-vault-X.Y.Z.wasm`, and `SHA256SUMS`. Run the workflow
+Intel) and Windows (x86_64), and `SHA256SUMS`. Run the workflow
 by hand to build everything without publishing.
 
 ## License

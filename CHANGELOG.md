@@ -4,6 +4,11 @@ CAMCarve Vault (tooldb up to 0.2.0) manages SolidCraft Routing's tool libraries,
 materials (Carvepath's tool databases up to 0.3.0). Each release's notes are its section here: the
 release workflow refuses a tag `vX.Y.Z` without a `## X.Y.Z` section.
 
+## Unreleased (fork)
+
+- Native builds only: the WebAssembly (WASI) build is dropped from the build, CI and releases, so
+  the fork can link the real SQLite library to edit Vectric tool databases.
+
 ## 0.4.1
 
 - Two tools can no longer be saved with the same number on a machine that was renamed in SolidCraft
