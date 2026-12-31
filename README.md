@@ -260,7 +260,26 @@ camcarve-vault vtdb show MyTools.vtdb 74f3                  # a tool's geometry 
 camcarve-vault vtdb set  MyTools.vtdb 74f3 diameter=0.255 notes="re-measured"
 camcarve-vault vtdb set  MyTools.vtdb 74f3 feed_rate=90 plunge_rate=30 --material Hardwood
 camcarve-vault vtdb set  MyTools.vtdb 74f3 tool_number=7 --material any
+
+camcarve-vault vtdb add-folder MyTools.vtdb "MyTools/End Mills/Downcut"
+camcarve-vault vtdb add  MyTools.vtdb --folder "MyTools/End Mills/Downcut" \
+    name_format='1/4" Downcut' tool_type="end mill" units=in diameter=0.25 num_flutes=2
+camcarve-vault vtdb add-cutting MyTools.vtdb '1/4" Downcut' --material Hardwood \
+    feed_rate=80 plunge_rate=20 spindle_speed=16000 stepdown=0.1 stepover=0.1
+camcarve-vault vtdb add-cutting MyTools.vtdb '1/4" Downcut' --material any tool_number=4
+camcarve-vault vtdb copy MyTools.vtdb 74f3 --name "Uptown Jenny (spare)"
+camcarve-vault vtdb remove-cutting MyTools.vtdb 74f3 --material Hardwood
+camcarve-vault vtdb remove MyTools.vtdb 6fe5
+camcarve-vault vtdb remove-folder MyTools.vtdb "MyTools/Spare"
 ```
+
+A new tool starts with no cutting data. `add-cutting` gives it a row for a material (or `any`,
+the machine-wide row), on the database's only machine or the one named with `--machine`. The row
+starts empty in the tool's units (inches and in/min, or mm and mm/min), or as a copy of another
+of its rows with `--copy-from`. A copy brings all of a tool's cutting data, and its drill bank,
+under new ids. Removing a tool removes its cutting data and drill bank; a folder is removed only
+when empty. Machines and materials must already be in the database. `tool_type`, `units` and
+`rate_units` take words as well as Vectric's codes (`end mill`, `v bit`, `in`, `mm/min`, …).
 
 Values are Vectric's own columns, in the row's own units as `show` prints them. `--material any` is
 the machine-wide row, where Vectric keeps the tool number. Ids and links between rows, and outlines,

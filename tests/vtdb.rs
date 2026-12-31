@@ -207,3 +207,200 @@ fn cli_tree_show_and_set() {
     let (ok, _, err) = cli(&["vtdb", "set", f, "geo-em", "diameter"]);
     assert!(!ok && err.contains("isn't COLUMN=VALUE"), "{err}");
 }
+
+/// Each folder's entries' sibling orders, which must stay 0, 1, 2, … with no gaps or repeats.
+fn orders(path: &Path) -> Vec<(Option<String>, Vec<i64>)> {
+    let conn = Connection::open(path).unwrap();
+    let mut st = conn.prepare("SELECT parent_group_id, sibling_order FROM tool_tree_entry ORDER BY parent_group_id, sibling_order").unwrap();
+    let mut out: Vec<(Option<String>, Vec<i64>)> = Vec::new();
+    for r in st.query_map([], |r| Ok((r.get::<_, Option<String>>(0)?, r.get::<_, i64>(1)?))).unwrap() {
+        let (p, o) = r.unwrap();
+        match out.last_mut() {
+            Some((lp, list)) if *lp == p => list.push(o),
+            _ => out.push((p, vec![o])),
+        }
+    }
+    out
+}
+
+fn assert_tidy(path: &Path) {
+    assert_eq!(sql_one::<String>(path, "PRAGMA integrity_check"), "ok");
+    assert_eq!(sql_one::<i64>(path, "SELECT COUNT(*) FROM pragma_foreign_key_check"), 0);
+    for (parent, list) in orders(path) {
+        assert_eq!(list, (0..list.len() as i64).collect::<Vec<_>>(), "sibling orders under {parent:?}");
+    }
+}
+
+fn kv(pairs: &[(&str, &str)]) -> Vec<(String, String)> {
+    pairs.iter().map(|(k, v)| (k.to_string(), v.to_string())).collect()
+}
+
+#[test]
+fn folders_are_added_with_their_parents_and_removed_when_empty() {
+    let path = fixture("folders");
+    let mut db = Vtdb::open(&path).unwrap();
+    let (id, backup) = db.add_folder("Library/Carving/Signs/Large").unwrap();
+    assert!(id.is_some() && backup.is_some());
+    // Already there: nothing to do.
+    assert_eq!(db.add_folder("library/CARVING/signs").unwrap(), (None, None));
+    let large = db.find_folder("Library/Carving/Signs/Large").unwrap().unwrap();
+    assert!(id.as_deref() == Some(large.as_str()));
+    assert!(db.remove_folder("Library/Carving/Signs").unwrap_err().contains("isn't empty"));
+    db.remove_folder("Library/Carving/Signs/Large").unwrap();
+    db.remove_folder("Library/Carving/Signs").unwrap();
+    assert!(db.find_folder("Library/Carving/Signs").unwrap_err().contains("no folder"));
+    assert!(db.remove_folder("Library/End Mills").unwrap_err().contains("isn't empty"));
+    assert!(db.add_folder("Library//x").unwrap_err().contains("isn't a folder path"));
+    assert_eq!(db.find_folder("/").unwrap(), None);
+    drop(db);
+    assert_tidy(&path);
+}
+
+#[test]
+fn a_tool_is_added_then_given_cutting_data() {
+    let path = fixture("add");
+    let mut db = Vtdb::open(&path).unwrap();
+    let mills = db.find_folder("Library/End Mills").unwrap();
+    assert!(db.add_tool(mills.clone(), &kv(&[("name_format", "Downcut"), ("units", "in")])).unwrap_err().contains("needs tool_type"));
+    let added =
+        db.add_tool(mills, &kv(&[("name_format", "Downcut 1/4\""), ("tool_type", "end mill"), ("units", "in"), ("diameter", "0.25")])).unwrap();
+    // Vectric's id spelling.
+    assert_eq!(added.geometry.len(), 36);
+    assert_eq!(added.geometry.matches('-').count(), 4);
+    let t = db.tool(&added.geometry).unwrap();
+    assert_eq!(t.tool.path, vec!["Library", "End Mills"]);
+    assert_eq!(t.geometry.get("tool_type"), &Cell::Int(1));
+    assert_eq!(t.geometry.get("units"), &Cell::Int(1));
+    assert!(t.cutting.is_empty());
+
+    // Empty, in the tool's units; then a copy of it; then a machine-wide row for its number.
+    db.add_cutting(&added.geometry, None, Some("oak"), None, &kv(&[("feed_rate", "80"), ("spindle_speed", "16000")])).unwrap();
+    db.add_cutting(&added.geometry, Some("Shop Router"), Some("MDF"), Some(Some("Oak")), &kv(&[("feed_rate", "120")])).unwrap();
+    db.add_cutting(&added.geometry, None, None, None, &kv(&[("tool_number", "9")])).unwrap();
+    let t = db.tool(&added.geometry).unwrap();
+    let oak = t.cutting_for(Some("Oak"), None).unwrap();
+    assert_eq!(
+        (oak.data.get("rate_units"), oak.data.get("length_units"), oak.data.get("feed_rate")),
+        (&Cell::Int(4), &Cell::Int(1), &Cell::Real(80.0))
+    );
+    let mdf = t.cutting_for(Some("mdf"), Some("shop router")).unwrap();
+    assert_eq!((mdf.data.get("spindle_speed"), mdf.data.get("feed_rate")), (&Cell::Int(16000), &Cell::Real(120.0)));
+    assert_eq!(t.cutting_for(None, None).unwrap().data.get("tool_number"), &Cell::Int(9));
+
+    assert!(db.add_cutting(&added.geometry, None, Some("Oak"), None, &[]).unwrap_err().contains("already has cutting data for Oak"));
+    assert!(db.add_cutting(&added.geometry, None, None, None, &[]).unwrap_err().contains("already has cutting data for any material"));
+    assert!(db.add_cutting(&added.geometry, None, Some("Walnut"), None, &[]).unwrap_err().contains("no material 'Walnut'"));
+    assert!(db.add_cutting(&added.geometry, Some("CNC 2"), Some("Oak"), None, &[]).unwrap_err().contains("no machine 'CNC 2'"));
+    drop(db);
+    assert_tidy(&path);
+}
+
+#[test]
+fn a_copy_lands_after_the_original_with_its_own_rows() {
+    let path = fixture("copy");
+    let mut db = Vtdb::open(&path).unwrap();
+    let copy = db.copy_tool("geo-vb", None, Some("V-Bit 90 spare")).unwrap();
+    let tools: Vec<String> = db.tools().unwrap().iter().map(|t| t.name.clone()).collect();
+    assert_eq!(&tools[1..3], &["V-Bit 90 6mm".to_string(), "V-Bit 90 spare".to_string()]);
+    let (a, b) = (db.tool("geo-vb").unwrap(), db.tool(&copy.geometry).unwrap());
+    assert_eq!(b.geometry.get("included_angle"), a.geometry.get("included_angle"));
+    assert_eq!(b.cutting.len(), 1);
+    assert_ne!(b.cutting[0].entity, a.cutting[0].entity);
+    assert_ne!(b.cutting[0].data.get("id"), a.cutting[0].data.get("id"));
+    assert_eq!(b.cutting[0].data.get("feed_rate"), a.cutting[0].data.get("feed_rate"));
+
+    // Changing the copy leaves the original alone.
+    let cut = b.cutting[0].data.get("id").as_str().unwrap().to_string();
+    db.set(&Target::Cutting(cut), &kv(&[("feed_rate", "1500")])).unwrap();
+    assert_eq!(db.tool("geo-vb").unwrap().cutting[0].data.get("feed_rate"), &Cell::Real(2000.0));
+
+    // Into another folder, keeping the entry's own name and notes; and a blob comes along.
+    let tbn = db.copy_tool("t-tbn", Some(db.find_folder("Library/End Mills").unwrap()), None).unwrap();
+    let t = db.tool(&tbn.geometry).unwrap();
+    assert_eq!((t.tool.name.as_str(), t.tool.path.join("/")), ("My tapered", "Library/End Mills".to_string()));
+    let form = db.copy_tool("geo-form", None, None).unwrap();
+    assert_eq!(db.tool(&form.geometry).unwrap().geometry.get("outline"), &Cell::Blob(5));
+    drop(db);
+    assert_tidy(&path);
+}
+
+#[test]
+fn removing_a_tool_takes_its_rows_and_closes_the_gap() {
+    let path = fixture("remove");
+    let mut db = Vtdb::open(&path).unwrap();
+    db.remove_tool("t-vb").unwrap();
+    assert!(db.find("geo-vb").is_err());
+    assert_eq!(sql_one::<i64>(&path, "SELECT COUNT(*) FROM tool_entity WHERE tool_geometry_id = 'geo-vb'"), 0);
+    assert_eq!(sql_one::<i64>(&path, "SELECT COUNT(*) FROM tool_cutting_data WHERE id = 'cut-vb-mdf'"), 0);
+    // Removing entries from the top and from inside folders; assert_tidy checks the orders.
+    db.remove_tool("geo-form").unwrap();
+    db.remove_tool("geo-loose").unwrap();
+    // The other tools' rows are untouched.
+    assert_eq!(db.tool("geo-em").unwrap().cutting.len(), 2);
+
+    // Removing one cutting row keeps the rest.
+    let t = db.tool("geo-em").unwrap();
+    let any = t.cutting_for(None, None).unwrap().entity.clone();
+    db.remove_cutting(&any).unwrap();
+    let t = db.tool("geo-em").unwrap();
+    assert_eq!(t.cutting.len(), 1);
+    assert!(t.cutting_for(Some("oak"), None).is_ok());
+    drop(db);
+    assert_tidy(&path);
+    assert_eq!(sql_one::<i64>(&path, "SELECT COUNT(*) FROM tool_tree_entry WHERE parent_group_id = 't-root'"), 2);
+}
+
+#[test]
+fn cli_add_copy_and_remove() {
+    let path = fixture("cli-add");
+    let f = path.to_str().unwrap();
+    let run = |args: &[&str]| {
+        let mut all = vec!["vtdb"];
+        all.extend_from_slice(args);
+        cli(&all)
+    };
+    let (ok, out, err) = run(&["add-folder", f, "Library/Spirals"]);
+    assert!(ok && out.contains("added the folder"), "{err}");
+    let (ok, out, err) = run(&["add", f, "--folder", "Library/Spirals", "name_format=Spiral 6mm", "tool_type=end mill", "units=mm", "diameter=6"]);
+    assert!(ok && out.contains("added 'Spiral 6mm'") && out.contains("add-cutting"), "{out}{err}");
+    let (ok, _, err) = run(&["add-cutting", f, "spiral 6mm", "--material", "MDF", "feed_rate=1800", "spindle_speed=18000"]);
+    assert!(ok, "{err}");
+    let (ok, out, err) = run(&["copy", f, "spiral 6mm", "--name", "Spiral 6mm B"]);
+    assert!(ok && out.contains("in Library / Spirals, with its cutting data"), "{out}{err}");
+    let (ok, out, _) = run(&["tree", f]);
+    assert!(out.contains("  Spirals/\n    Spiral 6mm  [") && out.contains("    Spiral 6mm B  ["), "{out}");
+    let (ok2, _, err) = run(&["remove-cutting", f, "Spiral 6mm B", "--material", "mdf"]);
+    assert!(ok && ok2, "{err}");
+    let (ok, _, err) = run(&["remove", f, "Spiral 6mm B"]);
+    assert!(ok, "{err}");
+    let (ok, _, err) = run(&["remove-folder", f, "Library/Spirals"]);
+    assert!(!ok && err.contains("isn't empty"), "{err}");
+    let (ok, _, err) = run(&["add", f, "name_format=x", "tool_type=1", "units=0"]);
+    assert!(!ok && err.contains("--folder"), "{err}");
+    assert_tidy(&path);
+}
+
+#[test]
+fn a_drill_bank_goes_with_its_tool() {
+    let path = fixture("banks");
+    Connection::open(&path)
+        .unwrap()
+        .execute_batch(
+            "INSERT INTO drill_bank_data VALUES ('bank-1', 2, 1, 32.0, 0, 0, 0, 0);
+             INSERT INTO drill_bank_drill (id, drill_bank_data_id, global_index, horizontal_index, vertical_index, user_drill_number, on_horizontal, on_vertical, diameter)
+               VALUES ('drill-1', 'bank-1', 0, 0, 0, 1, 1, 0, 5.0), ('drill-2', 'bank-1', 1, 1, 0, 2, 1, 0, 5.0);
+             UPDATE tool_geometry SET drill_bank_data_id = 'bank-1' WHERE id = 'geo-em';",
+        )
+        .unwrap();
+    let mut db = Vtdb::open(&path).unwrap();
+    let copy = db.copy_tool("geo-em", None, None).unwrap();
+    let bank = db.tool(&copy.geometry).unwrap().geometry.get("drill_bank_data_id").as_str().unwrap().to_string();
+    assert_ne!(bank, "bank-1");
+    assert_eq!(sql_one::<i64>(&path, &format!("SELECT COUNT(*) FROM drill_bank_drill WHERE drill_bank_data_id = '{bank}'")), 2);
+    db.remove_tool("geo-em").unwrap();
+    assert_eq!(sql_one::<i64>(&path, "SELECT COUNT(*) FROM drill_bank_data WHERE id = 'bank-1'"), 0);
+    assert_eq!(sql_one::<i64>(&path, "SELECT COUNT(*) FROM drill_bank_drill WHERE drill_bank_data_id = 'bank-1'"), 0);
+    assert_eq!(sql_one::<i64>(&path, &format!("SELECT COUNT(*) FROM drill_bank_drill WHERE drill_bank_data_id = '{bank}'")), 2);
+    drop(db);
+    assert_tidy(&path);
+}
