@@ -9,6 +9,7 @@ use camcarve_vault::db::{Cutting, Library, ToolKind, Units, DEFAULT_FILE, OLD_DE
 use camcarve_vault::links;
 use camcarve_vault::machines::{Dialect, Machine, Machines, ProgramUnits, SpindleStart, ToolChange, MACHINES_FILE};
 use camcarve_vault::ops::{self, ToolSpec};
+use camcarve_vault::vtdb::{Target, Vtdb};
 
 const USAGE: &str = "\
 CAMCarve Vault — manage SolidCraft Routing's tool libraries, machines and materials
@@ -35,6 +36,19 @@ usage:
   camcarve-vault check   [FILE] [--materials FILE]      validate without changing; lists warnings,
                                                          and with the folder's material database,
                                                          where the two files disagree
+
+Vectric tool databases (Aspire, VCarve 11 and 12), edited in place — close Aspire and VCarve first:
+  camcarve-vault vtdb tree FILE.vtdb [--json]            the folders and tools
+  camcarve-vault vtdb show FILE.vtdb TOOL [--json]       a tool's geometry and every cutting-data row
+  camcarve-vault vtdb set  FILE.vtdb TOOL COLUMN=VALUE... [--material M] [--machine M]
+                                                         change columns of the tool's geometry, or
+                                                         with --material (a name, or \"any\" for the
+                                                         machine-wide row) of its cutting data;
+                                                         an empty VALUE clears a column. Lengths and
+                                                         feeds are in the row's own units, as shown.
+                                                         The first change of the day backs the file
+                                                         up to FILE.vtdb.YYYY-MM-DD.bak
+  a TOOL is its id, its tree entry's id, the start of either, or its name (any case).
 
 material commands — the folder's materials.json, or --materials FILE:
   camcarve-vault material list [--materials FILE] [--json]
@@ -1430,6 +1444,212 @@ fn run_machine(args: &[String]) -> Result<ExitCode, String> {
     }
 }
 
+// ------------------------------------------------------------ vectric (vtdb) ----
+
+fn vtdb_flags(sub: &str) -> Option<Flags> {
+    let f = |values, switches, positionals| Some(Flags { values, switches, positionals });
+    match sub {
+        "tree" => f(&[], &["json"], 1),
+        "show" => f(&[], &["json"], 2),
+        "set" => f(&["material", "machine"], &[], 64),
+        _ => None,
+    }
+}
+
+fn run_vtdb(args: &[String]) -> Result<ExitCode, String> {
+    let Some(sub) = args.first() else {
+        eprint!("{USAGE}");
+        return Ok(ExitCode::from(2));
+    };
+    if args.iter().any(|a| a == "--help" || a == "-h") {
+        print!("{USAGE}");
+        return Ok(ExitCode::SUCCESS);
+    }
+    let Some(spec) = vtdb_flags(sub) else {
+        eprint!("camcarve-vault: 'vtdb {sub}' is not a command; try tree, show or set\n\n{USAGE}");
+        return Ok(ExitCode::from(2));
+    };
+    let cli = match Cli::parse(sub, &args[1..], &spec) {
+        Ok(cli) => cli,
+        Err(msg) => {
+            eprintln!("camcarve-vault: vtdb {sub}: {msg}\nrun `camcarve-vault --help` for usage");
+            return Ok(ExitCode::from(2));
+        }
+    };
+    let Some(file) = cli.positionals.first() else {
+        eprintln!("camcarve-vault: vtdb {sub}: which file? give the .vtdb\nrun `camcarve-vault --help` for usage");
+        return Ok(ExitCode::from(2));
+    };
+    let mut db = Vtdb::open(Path::new(file))?;
+    match sub.as_str() {
+        "tree" => cmd_vtdb_tree(&db, &cli),
+        "show" => {
+            let key = cli.positionals.get(1).ok_or("which tool? give its id or name")?;
+            cmd_vtdb_show(&db, key, cli.has("json"))
+        }
+        _ => cmd_vtdb_set(&mut db, &cli),
+    }
+}
+
+fn json_out<T: serde::Serialize>(v: &T) -> Result<ExitCode, String> {
+    println!("{}", serde_json::to_string_pretty(v).map_err(|e| e.to_string())?);
+    Ok(ExitCode::SUCCESS)
+}
+
+fn cmd_vtdb_tree(db: &Vtdb, cli: &Cli) -> Result<ExitCode, String> {
+    let tools = db.tools()?;
+    if cli.has("json") {
+        return json_out(&tools);
+    }
+    let mut last: Vec<String> = Vec::new();
+    for t in &tools {
+        // Print each folder the first time it is reached.
+        let common = last.iter().zip(&t.path).take_while(|(a, b)| a == b).count();
+        for (depth, folder) in t.path.iter().enumerate().skip(common) {
+            println!("{}{folder}/", "  ".repeat(depth));
+        }
+        last = t.path.clone();
+        let short: String = t.geometry.chars().take(8).collect();
+        let outside = if t.entry.is_none() { "  (in no folder)" } else { "" };
+        println!("{}{}  [{short}] {}{outside}", "  ".repeat(t.path.len()), t.name, vtdb_type(t.tool_type));
+    }
+    if tools.is_empty() {
+        println!("(no tools)");
+    }
+    Ok(ExitCode::SUCCESS)
+}
+
+/// Vectric's tool type codes.
+fn vtdb_type(code: i64) -> String {
+    match code {
+        0 => "ball nose".into(),
+        1 => "end mill".into(),
+        2 => "radiused end mill".into(),
+        3 => "V-bit".into(),
+        4 => "engraving".into(),
+        5 => "tapered ball nose".into(),
+        6 => "drill".into(),
+        8 => "form tool".into(),
+        9 => "diamond drag".into(),
+        n => format!("type {n}"),
+    }
+}
+
+fn vtdb_units(code: Option<i64>) -> &'static str {
+    match code {
+        Some(0) => "mm",
+        Some(1) => "inches",
+        _ => "?",
+    }
+}
+
+fn vtdb_rate(code: Option<i64>) -> &'static str {
+    match code {
+        Some(0) => "mm/s",
+        Some(1) => "mm/min",
+        Some(2) => "m/min",
+        Some(3) => "in/s",
+        Some(4) => "in/min",
+        Some(5) => "ft/min",
+        _ => "?",
+    }
+}
+
+fn print_row(row: &camcarve_vault::vtdb::Row, skip: &[&str]) {
+    for (k, v) in &row.0 {
+        if skip.contains(&k.as_str()) || v.is_null() {
+            continue;
+        }
+        println!("    {k:<20} {v}");
+    }
+}
+
+fn cmd_vtdb_show(db: &Vtdb, key: &str, json: bool) -> Result<ExitCode, String> {
+    let tool = db.tool(key)?;
+    if json {
+        return json_out(&tool);
+    }
+    let t = &tool.tool;
+    println!("{}", t.name);
+    println!(
+        "  id {}  ({}{})",
+        t.geometry,
+        vtdb_type(t.tool_type),
+        if t.path.is_empty() { String::new() } else { format!(", in {}", t.path.join(" / ")) }
+    );
+    println!("  geometry, lengths in {}:", vtdb_units(tool.geometry.get("units").as_i64()));
+    print_row(&tool.geometry, &["id"]);
+    if tool.cutting.is_empty() {
+        println!("  no cutting data");
+    }
+    for c in &tool.cutting {
+        let machine = c.machine.as_ref().map(|m| m.name.as_str()).unwrap_or("any machine");
+        let material = c.material.as_ref().map(|m| m.name.as_str()).unwrap_or("any material");
+        println!(
+            "  cutting data, {material} on {machine} (lengths in {}, feeds in {}):",
+            vtdb_units(c.data.get("length_units").as_i64()),
+            vtdb_rate(c.data.get("rate_units").as_i64())
+        );
+        print_row(&c.data, &["id"]);
+    }
+    Ok(ExitCode::SUCCESS)
+}
+
+fn cmd_vtdb_set(db: &mut Vtdb, cli: &Cli) -> Result<ExitCode, String> {
+    let key = cli.positionals.get(1).ok_or("which tool? give its id or name")?;
+    let mut changes = Vec::new();
+    for p in &cli.positionals[2..] {
+        let (k, v) = p.split_once('=').ok_or_else(|| format!("'{p}' isn't COLUMN=VALUE"))?;
+        changes.push((k.trim().to_string(), v.to_string()));
+    }
+    if changes.is_empty() {
+        return Err("nothing to change: give COLUMN=VALUE after the tool".into());
+    }
+    let tool = db.tool(key)?;
+    let target = match cli.get("material") {
+        None => {
+            if cli.has("machine") {
+                return Err("--machine picks cutting data; give --material too (\"any\" for the machine-wide row)".into());
+            }
+            Target::Geometry(tool.tool.geometry.clone())
+        }
+        Some(material) => {
+            let any = matches!(material.trim().to_ascii_lowercase().as_str(), "any" | "none" | "");
+            let matches_named = |n: &Option<camcarve_vault::vtdb::Named>, want: &str| {
+                n.as_ref().is_some_and(|n| n.id == want || n.name.eq_ignore_ascii_case(want.trim()))
+            };
+            let rows: Vec<_> = tool
+                .cutting
+                .iter()
+                .filter(|c| if any { c.material.is_none() } else { matches_named(&c.material, material) })
+                .filter(|c| cli.get("machine").is_none_or(|m| matches_named(&c.machine, m)))
+                .collect();
+            let what = format!(
+                "{}{}",
+                if any { "any material".to_string() } else { material.to_string() },
+                cli.get("machine").map(|m| format!(" on {m}")).unwrap_or_default()
+            );
+            match rows.as_slice() {
+                [c] => Target::Cutting(c.data.get("id").as_str().unwrap_or_default().to_string()),
+                [] => return Err(format!("'{}' has no cutting data for {what}; add it in Vectric first", tool.tool.name)),
+                _ => return Err(format!("'{}' has cutting data for {what} on several machines; pick one with --machine", tool.tool.name)),
+            }
+        }
+    };
+    let report = db.set(&target, &changes)?;
+    if let Some(b) = &report.backup {
+        println!("backed up to {}", b.display());
+    }
+    if report.changed.is_empty() {
+        println!("no change: '{}' already had those values", tool.tool.name);
+    }
+    for c in &report.changed {
+        let show = |v: &camcarve_vault::vtdb::Cell| if v.is_null() { "(none)".to_string() } else { v.to_string() };
+        println!("{}: {} {} → {}", tool.tool.name, c.column, show(&c.before), show(&c.after));
+    }
+    Ok(ExitCode::SUCCESS)
+}
+
 // ---------------------------------------------------------------- dispatch ----
 
 fn run(args: &[String]) -> Result<ExitCode, String> {
@@ -1446,6 +1666,9 @@ fn run(args: &[String]) -> Result<ExitCode, String> {
     }
     if command == "machine" {
         return run_machine(&args[1..]);
+    }
+    if command == "vtdb" {
+        return run_vtdb(&args[1..]);
     }
     let Some(spec) = flags_for(command) else {
         eprint!("camcarve-vault: '{command}' is not a command\n\n{USAGE}");

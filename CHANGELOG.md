@@ -8,6 +8,9 @@ release workflow refuses a tag `vX.Y.Z` without a `## X.Y.Z` section.
 
 - Native builds only: the WebAssembly (WASI) build is dropped from the build, CI and releases, so
   the fork can link the real SQLite library to edit Vectric tool databases.
+- `camcarve-vault vtdb tree|show|set`: edit a Vectric Aspire or VCarve 11/12 tool database in place,
+  through SQLite (`rusqlite`, bundled), changing only the named columns, with a daily backup and
+  SQLite's integrity checks before each commit.
 
 ## 0.4.1
 

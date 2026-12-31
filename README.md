@@ -248,6 +248,29 @@ What doesn't, and is listed after the import: form tools and diamond drags (the 
 them; SolidCraft Routing's Quick Engrave cuts a diamond drag with a V-bit), cutting rows missing a feed, speed or pass depth, and repeated tool numbers. A row
 with no stepover gets 0.4. The Vault reads the SQLite file itself (`src/sqlite.rs`, read-only).
 
+## Editing Vectric tool databases in place
+
+`camcarve-vault vtdb` edits an Aspire or VCarve 11/12 `.vtdb` itself, without converting it: an edit
+changes only the columns it names, on the one row it names, and every other row, column and table
+(drill banks, name formats, form-tool outlines, columns a later Vectric adds) stays exactly as it was.
+
+```sh
+camcarve-vault vtdb tree MyTools.vtdb                       # folders and tools, with short ids
+camcarve-vault vtdb show MyTools.vtdb 74f3                  # a tool's geometry and cutting data
+camcarve-vault vtdb set  MyTools.vtdb 74f3 diameter=0.255 notes="re-measured"
+camcarve-vault vtdb set  MyTools.vtdb 74f3 feed_rate=90 plunge_rate=30 --material Hardwood
+camcarve-vault vtdb set  MyTools.vtdb 74f3 tool_number=7 --material any
+```
+
+Values are Vectric's own columns, in the row's own units as `show` prints them. `--material any` is
+the machine-wide row, where Vectric keeps the tool number. Ids and links between rows, and outlines,
+can't be edited. **Close Aspire and VCarve first**: they may write their copy back over the change.
+
+Each write first backs the file up to `NAME.vtdb.YYYY-MM-DD.bak` beside it (once a day), then runs
+in one transaction committed only if SQLite's integrity and foreign-key checks pass. Vectric keeps
+its databases in WAL mode (recent changes sit in `NAME.vtdb-wal` until SQLite folds them in): copy
+a `.vtdb` by hand only with Vectric closed. The file stays in Vectric's mode.
+
 ## Guarantees
 
 - **SolidCraft Routing's checks run before every write.** Anything it would refuse — duplicate ids,
