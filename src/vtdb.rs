@@ -1346,7 +1346,18 @@ impl Vtdb {
             return Err(format!("can't name a backup for {}", self.path.display()));
         };
         self.conn.execute("VACUUM INTO ?1", [s]).map_err(|e| format!("couldn't make the backup {}: {}", to.display(), sql_err(e)))?;
+        // VACUUM INTO writes a rollback-journal database; Vectric keeps its tool database in WAL
+        // mode. Match it, so that restoring is renaming the backup. Exclusive locking, as for the
+        // database itself: no -shm, which a Parallels shared folder can't hold.
+        let wal = || -> rusqlite::Result<()> {
+            let b = Connection::open_with_flags(&to, OpenFlags::SQLITE_OPEN_READ_WRITE | OpenFlags::SQLITE_OPEN_NO_MUTEX)?;
+            b.pragma_update(None, "locking_mode", "EXCLUSIVE")?;
+            b.pragma_update_and_check(None, "journal_mode", "WAL", |r| r.get::<_, String>(0))?;
+            b.close().map_err(|(_, e)| e)
+        };
+        wal().map_err(|e| format!("made the backup {}, but couldn't put it in WAL mode: {}", to.display(), sql_err(e)))?;
         remove_apple_double(&to);
+        let _ = std::fs::remove_file(to.with_file_name(format!("._{}-wal", to.file_name().unwrap_or_default().to_string_lossy())));
         Ok(Some(to))
     }
 }

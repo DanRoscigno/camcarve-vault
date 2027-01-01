@@ -335,7 +335,8 @@ The Vault opens a `.vtdb` with SQLite's exclusive locking: it keeps the write-ah
 in its own memory rather than in a shared `-shm` file, which can't work between the Mac and
 Windows (over a Parallels shared folder SQLite can't open such a file otherwise), and it holds
 the database from its first read until it closes it. The daily backup lands beside the file,
-`tools.vtdb.YYYY-MM-DD.bak`, as well as Aspire's own backups in `...\V<version>\Backups\ToolDatabase`.
+`tools.vtdb.YYYY-MM-DD.bak`, in WAL mode as Vectric keeps the database, so restoring it is a rename
+(with the Tool Database window closed); as well as Aspire's own backups in `...\V<version>\Backups\ToolDatabase`.
 
 ### Keeping a tool database in git
 
