@@ -310,6 +310,25 @@ pub struct Vtdb {
     path: PathBuf,
 }
 
+impl Drop for Vtdb {
+    /// On a drive without Mac file attributes (a Parallels shared Windows folder), macOS keeps
+    /// the attributes it gives a file the Vault opened in a "._NAME" file beside it. Aspire's
+    /// folder needn't collect them.
+    fn drop(&mut self) {
+        // Close the file first: closing writes the log into it, which would make the file again.
+        if let Ok(empty) = Connection::open_in_memory() {
+            drop(std::mem::replace(&mut self.conn, empty));
+        }
+        remove_apple_double(&self.path);
+    }
+}
+
+fn remove_apple_double(path: &Path) {
+    if let Some(name) = path.file_name() {
+        let _ = std::fs::remove_file(path.with_file_name(format!("._{}", name.to_string_lossy())));
+    }
+}
+
 fn sql_err(e: rusqlite::Error) -> String {
     match e {
         rusqlite::Error::SqliteFailure(f, msg) if f.code == rusqlite::ErrorCode::DatabaseBusy || f.code == rusqlite::ErrorCode::DatabaseLocked => {
@@ -1086,11 +1105,7 @@ impl Vtdb {
             return Err(format!("can't name a backup for {}", self.path.display()));
         };
         self.conn.execute("VACUUM INTO ?1", [s]).map_err(|e| format!("couldn't make the backup {}: {}", to.display(), sql_err(e)))?;
-        // On a drive without Mac file attributes (a Parallels shared Windows folder), macOS keeps a
-        // new file's attributes in a "._NAME" file beside it. Aspire's folder needn't collect them.
-        if let Some(name) = to.file_name() {
-            let _ = std::fs::remove_file(to.with_file_name(format!("._{}", name.to_string_lossy())));
-        }
+        remove_apple_double(&to);
         Ok(Some(to))
     }
 }

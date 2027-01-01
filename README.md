@@ -303,8 +303,10 @@ camcarve-vault vtdb tree "$T"
 camcarve-vault-ui "$(dirname "$T")"     # the page, on that folder
 ```
 
-**Close Aspire and VCarve first.** While either has the database open it keeps a `tools.vtdb-shm`
-file beside it, and the Vault refuses the file until that is gone. File locks don't reach across a
+**Close Aspire's Tool Database window first,** and any tool picker (VCarve's too). Aspire opens
+the database only while something needs it, keeping a `tools.vtdb-shm` file beside it meanwhile,
+and the Vault refuses the file until that is gone. Aspire itself can stay open (checked with Aspire
+12.5: an edit made with the window closed shows when it is opened again). File locks don't reach across a
 Parallels shared folder, so that file is the only sign the Mac side has that Vectric is using the
 database; edits made under a running Aspire could be lost, or lose Aspire's. If neither program
 is running and the file stays, open and close the database in Aspire once, or delete
