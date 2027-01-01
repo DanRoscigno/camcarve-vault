@@ -453,7 +453,7 @@ fn round(v: f64, places: i32) -> f64 {
 }
 
 /// Vectric's name for a tool type, as its `{Tool Type}` placeholder gives it.
-fn type_label(code: i64) -> &'static str {
+pub(crate) fn type_label(code: i64) -> &'static str {
     match code {
         0 => "Ball Nose",
         1 => "End Mill",

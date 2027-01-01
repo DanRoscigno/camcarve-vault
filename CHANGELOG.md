@@ -23,6 +23,10 @@ release workflow refuses a tag `vX.Y.Z` without a `## X.Y.Z` section.
 - Machines and materials: `camcarve-vault vtdb machines | machine | set-machine | remove-machine |
   materials | add-material | rename-material | remove-material`, and a **Machines & materials** view
   on the Vectric page. Names are unique ignoring case; one that cutting rows use can't be removed.
+- `camcarve-vault vtdb export FILE.vtdb DIR` and `vtdb import DIR NEW.vtdb`: a tool database as
+  text for git, `database.toml` and one TOML file per tool in folders like the tool tree, with
+  nothing lost (every row, column and id; checked on Aspire's and VCarve's databases) and a fixed
+  order, so a pull request shows just the lines that changed.
 - `camcarve-vault vtdb copy-cutting --from MACHINE --to MACHINE` (with `--material`, `--folder`,
   `--replace`, `--dry-run`), and **Copy cutting data to…** on the page: one machine's cutting data
   copied to another, the rows it lacks made, the rows it has kept unless replaced.

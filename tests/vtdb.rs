@@ -748,3 +748,164 @@ fn cli_copy_cutting() {
     assert_eq!(machine_rows(&path, "mach-2"), machine_rows(&path, "mach-1"));
     assert_tidy(&path);
 }
+
+/// Every row of every table, sorted: the same for two databases with the same contents, whatever
+/// order their rows went in.
+fn contents(path: &Path) -> Vec<String> {
+    let mut rows = dump(path);
+    rows.sort();
+    let conn = Connection::open(path).unwrap();
+    let mut schema: Vec<String> = conn
+        .prepare("SELECT type || ' ' || name || ': ' || coalesce(sql, '') FROM sqlite_master")
+        .unwrap()
+        .query_map([], |r| r.get(0))
+        .unwrap()
+        .map(Result::unwrap)
+        .collect();
+    schema.sort();
+    schema.extend(rows);
+    schema
+}
+
+fn export_dir(tag: &str) -> PathBuf {
+    let dir = std::env::temp_dir().join(format!("vault-export-{}-{tag}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    dir
+}
+
+fn files_under(dir: &Path) -> Vec<String> {
+    fn walk(d: &Path, root: &Path, out: &mut Vec<String>) {
+        for e in std::fs::read_dir(d).unwrap().flatten() {
+            let p = e.path();
+            if p.is_dir() {
+                walk(&p, root, out);
+            } else {
+                out.push(p.strip_prefix(root).unwrap().to_string_lossy().replace('\\', "/"));
+            }
+        }
+    }
+    let mut out = Vec::new();
+    walk(dir, dir, &mut out);
+    out.sort();
+    out
+}
+
+#[test]
+fn export_and_import_keep_everything() {
+    let path = fixture("export");
+    // A drill bank, a row no tool uses, and text that needs escaping.
+    Connection::open(&path)
+        .unwrap()
+        .execute_batch(
+            "INSERT INTO drill_bank_data VALUES ('bank-1', 2, 1, 32.0, 0, 0, 0, 0);
+             INSERT INTO drill_bank_drill (id, drill_bank_data_id, global_index, horizontal_index, vertical_index, user_drill_number, on_horizontal, on_vertical, diameter)
+               VALUES ('drill-2', 'bank-1', 1, 1, 0, 2, 1, 0, 5.0), ('drill-1', 'bank-1', 0, 0, 0, 1, 1, 0, 5.0);
+             UPDATE tool_geometry SET drill_bank_data_id = 'bank-1', notes = 'line one
+line \"two\" \\ tab	end' WHERE id = 'geo-em';
+             INSERT INTO tool_cutting_data (id, rate_units, length_units, feed_rate) VALUES ('cut-orphan', 1, 0, 1e-7);",
+        )
+        .unwrap();
+    let dir = export_dir("keep");
+    let r = Vtdb::open(&path).unwrap().export(&dir).unwrap();
+    assert_eq!((r.tools, r.folders, r.removed), (5, 4, 0));
+    assert_eq!(
+        files_under(&dir),
+        [
+            "database.toml",
+            "tools/(not in the tree)/Ball Nose (1-8″).toml",
+            "tools/Library/Carving/My tapered.toml",
+            "tools/Library/Carving/V-Bits/V-Bit 90 6mm.toml",
+            "tools/Library/End Mills/End Mill (1-4″).toml",
+            "tools/Library/Ogee 3-4″.toml",
+        ]
+    );
+    let em = std::fs::read_to_string(dir.join("tools/Library/End Mills/End Mill (1-4″).toml")).unwrap();
+    assert!(em.starts_with("# Library / End Mills / End Mill (1/4\")\n"), "{em}");
+    assert!(em.contains("tool_type = 1  # end mill\n") && em.contains("units = 1  # inches\n"), "{em}");
+    assert!(em.contains("[cutting.\"Shop Router\".Oak]\nrate_units = "), "a section's values come right after its header: {em}");
+    assert!(em.contains("[[drill]]"), "{em}");
+    let form = std::fs::read_to_string(dir.join("tools/Library/Ogee 3-4″.toml")).unwrap();
+    assert!(form.contains("outline = { hex = \"0102030405\" }"), "{form}");
+    let db_text = std::fs::read_to_string(dir.join("database.toml")).unwrap();
+    assert!(db_text.contains("[[unattached.tool_cutting_data]]") && db_text.contains("feed_rate = 1e-7"), "{db_text}");
+
+    // Import rebuilds the same database, in WAL mode, and exporting it changes nothing.
+    let back = path.with_file_name("Back.vtdb");
+    let r = camcarve_vault::vtdb::import(&dir, &back).unwrap();
+    assert_eq!((r.tools, r.foreign_key_problems), (5, 0));
+    assert_eq!(contents(&back), contents(&path));
+    let head = std::fs::read(&back).unwrap();
+    assert_eq!((head[18], head[19]), (2, 2), "WAL mode, as Vectric keeps it");
+    let r = Vtdb::open(&back).unwrap().export(&dir).unwrap();
+    assert_eq!((r.changed, r.removed), (0, 0), "the same database writes the same files");
+
+    // Import never writes over a file, and leaves nothing behind when it fails.
+    let e = camcarve_vault::vtdb::import(&dir, &back).unwrap_err();
+    assert!(e.contains("exists; import to a new file"), "{e}");
+    let bad = dir.join("tools/Library/Ogee 3-4″.toml");
+    std::fs::write(&bad, form.replace("tool_type = 8", "tool_tipe = 8")).unwrap();
+    let broken = path.with_file_name("Broken.vtdb");
+    let e = camcarve_vault::vtdb::import(&dir, &broken).unwrap_err();
+    assert!(e.contains("Ogee 3-4″.toml") && e.contains("no column 'tool_tipe'"), "{e}");
+    assert!(!broken.exists());
+}
+
+#[test]
+fn an_export_changes_only_what_changed() {
+    let path = fixture("export-diff");
+    let dir = export_dir("diff");
+    Vtdb::open(&path).unwrap().export(&dir).unwrap();
+    std::fs::write(dir.join("README.md"), "mine").unwrap();
+    std::fs::write(dir.join("tools/notes.txt"), "mine too").unwrap();
+    let em = dir.join("tools/Library/End Mills/End Mill (1-4″).toml");
+    let before = std::fs::read_to_string(&em).unwrap();
+
+    let mut db = Vtdb::open(&path).unwrap();
+    let oak = db.tool("geo-em").unwrap().cutting_for(Some("oak"), None).unwrap().data.get("id").as_str().unwrap().to_string();
+    db.set(&Target::Cutting(oak), &kv(&[("feed_rate", "55")])).unwrap();
+    let r = db.export(&dir).unwrap();
+    assert_eq!((r.changed, r.removed), (1, 0), "only the tool's file");
+    let after = std::fs::read_to_string(&em).unwrap();
+    let changed: Vec<(&str, &str)> = before.lines().zip(after.lines()).filter(|(a, b)| a != b).collect();
+    assert_eq!(changed.len(), 1, "one line: {changed:?}");
+    assert!(changed[0].1 == "feed_rate = 55.0", "{changed:?}");
+
+    // A removed tool's file goes; files the export didn't write stay.
+    db.remove_tool("geo-vb").unwrap();
+    let r = db.export(&dir).unwrap();
+    assert_eq!(r.removed, 1);
+    assert!(!dir.join("tools/Library/Carving/V-Bits").exists(), "an emptied folder goes too");
+    assert!(dir.join("README.md").exists() && dir.join("tools/notes.txt").exists());
+
+    // Two tools that would share a file each get their id's start.
+    db.copy_tool("geo-em", None, None).unwrap();
+    db.export(&dir).unwrap();
+    let mills: Vec<String> = files_under(&dir).into_iter().filter(|f| f.starts_with("tools/Library/End Mills/")).collect();
+    assert_eq!(mills.len(), 2);
+    assert!(mills.iter().any(|f| f.ends_with("End Mill (1-4″) [geo-em].toml")), "{mills:?}");
+    drop(db);
+
+    // A folder of other files isn't written into.
+    let other = export_dir("other");
+    std::fs::create_dir_all(&other).unwrap();
+    std::fs::write(other.join("x.txt"), "").unwrap();
+    let e = Vtdb::open(&path).unwrap().export(&other).unwrap_err();
+    assert!(e.contains("has files but no database.toml"), "{e}");
+}
+
+#[test]
+fn cli_export_and_import() {
+    let path = fixture("cli-export");
+    let dir = export_dir("cli");
+    let (f, d) = (path.to_str().unwrap(), dir.to_str().unwrap());
+    let (ok, out, err) = cli(&["vtdb", "export", f, d]);
+    assert!(ok && out.contains("exported 5 tools and 4 folders to") && out.contains("6 files written"), "{out}{err}");
+    let (ok, out, _) = cli(&["vtdb", "export", f, d]);
+    assert!(ok && out.contains("no file changed"), "{out}");
+    let back = path.with_file_name("Back.vtdb");
+    let (ok, out, err) = cli(&["vtdb", "import", d, back.to_str().unwrap()]);
+    assert!(ok && out.contains("5 tools") && out.contains("close the Tool Database window, then put it in place"), "{out}{err}");
+    assert_eq!(contents(&back), contents(&path));
+    let (ok, _, err) = cli(&["vtdb", "import", d, f]);
+    assert!(!ok && err.contains("exists"), "{err}");
+}

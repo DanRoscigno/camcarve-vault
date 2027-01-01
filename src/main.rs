@@ -67,6 +67,9 @@ Vectric tool databases (Aspire, VCarve 11 and 12), edited in place — close Asp
                                                          (or any) on a machine (default: the only
                                                          one), copied from another of its rows or
                                                          empty in the tool's units
+  camcarve-vault vtdb export FILE.vtdb DIR               the database as text, for git: DIR/database.toml
+                                                         and one file per tool in DIR/tools/
+  camcarve-vault vtdb import DIR NEW.vtdb                rebuild a database from an export, as a new file
   camcarve-vault vtdb machines FILE.vtdb [--json]          the machines, with how many cutting rows each has
   camcarve-vault vtdb machine FILE.vtdb MACHINE           every column of one machine
   camcarve-vault vtdb set-machine FILE.vtdb MACHINE COLUMN=VALUE...
@@ -1510,6 +1513,7 @@ fn vtdb_flags(sub: &str) -> Option<Flags> {
         "set-machine" => f(&[], &[], 64),
         "rename-material" => f(&[], &[], 3),
         "copy-cutting" => f(&["from", "to", "material", "folder"], &["replace", "dry-run"], 1),
+        "export" | "import" => f(&[], &[], 2),
         _ => None,
     }
 }
@@ -1525,7 +1529,7 @@ fn run_vtdb(args: &[String]) -> Result<ExitCode, String> {
     }
     let Some(spec) = vtdb_flags(sub) else {
         eprint!(
-            "camcarve-vault: 'vtdb {sub}' is not a command; try tree, show, set, add, copy, remove, move, add-folder, remove-folder, move-folder, add-cutting, remove-cutting, copy-cutting, machines, machine, set-machine, remove-machine, materials, add-material, rename-material or remove-material\n\n{USAGE}"
+            "camcarve-vault: 'vtdb {sub}' is not a command; try tree, show, set, add, copy, remove, move, add-folder, remove-folder, move-folder, add-cutting, remove-cutting, copy-cutting, export, import, machines, machine, set-machine, remove-machine, materials, add-material, rename-material or remove-material\n\n{USAGE}"
         );
         return Ok(ExitCode::from(2));
     };
@@ -1540,6 +1544,16 @@ fn run_vtdb(args: &[String]) -> Result<ExitCode, String> {
         eprintln!("camcarve-vault: vtdb {sub}: which file? give the .vtdb\nrun `camcarve-vault --help` for usage");
         return Ok(ExitCode::from(2));
     };
+    if sub == "import" {
+        let to = cli.positionals.get(1).ok_or("import to which file? give DIR then the new .vtdb")?;
+        let r = camcarve_vault::vtdb::import(Path::new(file), Path::new(to))?;
+        println!("rebuilt {to}: {} tools, {} rows", r.tools, r.rows);
+        if r.foreign_key_problems > 0 {
+            println!("{} rows link to rows that aren't there, as they did in the exported database", r.foreign_key_problems);
+        }
+        println!("to use it, close the Tool Database window, then put it in place of the old file");
+        return Ok(ExitCode::SUCCESS);
+    }
     let mut db = Vtdb::open(Path::new(file))?;
     let second = || cli.positionals.get(1).map(String::as_str);
     match sub.as_str() {
@@ -1576,6 +1590,18 @@ fn run_vtdb(args: &[String]) -> Result<ExitCode, String> {
         "add-cutting" => cmd_vtdb_add_cutting(&mut db, &cli),
         "remove-cutting" => cmd_vtdb_remove_cutting(&mut db, &cli),
         "copy-cutting" => cmd_vtdb_copy_cutting(&mut db, &cli),
+        "export" => {
+            let dir = second().ok_or("export to which folder? give the .vtdb then a folder")?;
+            let r = db.export(Path::new(dir))?;
+            let s = |n: usize| if n == 1 { "" } else { "s" };
+            println!("exported {} tool{} and {} folder{} to {dir}", r.tools, s(r.tools), r.folders, s(r.folders));
+            match (r.changed, r.removed) {
+                (0, 0) => println!("no file changed"),
+                (c, 0) => println!("{c} file{} written", s(c)),
+                (c, d) => println!("{c} file{} written, {d} removed", s(c)),
+            }
+            Ok(ExitCode::SUCCESS)
+        }
         _ => cmd_vtdb_machines_materials(&mut db, sub, &cli),
     }
 }
