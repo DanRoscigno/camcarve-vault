@@ -1,6 +1,8 @@
 -- A made-up Vectric tool database (.vtdb) for tests/vectric.rs, in Vectric's schema (version 12
 -- tables, the ones the Vault reads). Rebuild with:
 --   rm -f tests/data/vectric-sample.vtdb && sqlite3 tests/data/vectric-sample.vtdb < tests/data/vectric-sample.sql
+-- Angles are stored as Vectric stores them: the included angle for every type (Aspire shows an
+-- engraving tool's and a tapered ball nose's halved, as the side angle).
 -- It exercises: every tool type the Vault maps or skips, inch and mm tools, feed-rate codes, name
 -- templates, a stepover-less row, an incomplete row, a duplicate name, a note long enough for
 -- overflow pages, a table spanning several pages (materials), and rows written before ALTER TABLE
@@ -103,8 +105,8 @@ INSERT INTO tool_geometry (id, name_format, notes, tool_type, units, diameter, i
   ('g-upcut', 'unused', 'Long note: ' || hex(zeroblob(2000)), 1, 1, 0.25, NULL, NULL, 2, 1.0, NULL),
   ('g-upcut2', 'unused', NULL, 1, 1, 0.25, NULL, NULL, 3, NULL, NULL),
   ('g-ball', '{Tool Type} ({Diameter|F}{Units Short})', NULL, 0, 0, 6.0, NULL, NULL, 2, 20.0, NULL),
-  ('g-engr', '{Tool Type} ({Side Angle|.0}°, Tip {Flat Diameter} - {Diameter|F}{Units Short})', NULL, 4, 0, 3.0, 15.0, 0.2, 1, NULL, NULL),
-  ('g-tbn', 'unused', NULL, 5, 1, 0.25, 3.5, NULL, 2, NULL, 0.03125),
+  ('g-engr', '{Tool Type} ({Side Angle|.0}°, Tip {Flat Diameter} - {Diameter|F}{Units Short})', NULL, 4, 0, 3.0, 30.0, 0.2, 1, NULL, NULL),
+  ('g-tbn', 'unused', NULL, 5, 1, 0.25, 7.0, NULL, 2, NULL, 0.03125),
   ('g-vbit', '{Tool Type} ({Included Angle|.0}° - {Diameter|F}{Units Short})', NULL, 3, 1, 0.5, 90.0, NULL, 2, NULL, NULL),
   ('g-form', 'unused', NULL, 8, 1, 1.0, NULL, NULL, 2, NULL, NULL),
   ('g-drill', 'Drill {Diameter}{Units Short}', NULL, 6, 0, 3.0, NULL, NULL, 2, NULL, NULL);

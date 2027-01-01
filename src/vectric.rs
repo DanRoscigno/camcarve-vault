@@ -5,8 +5,10 @@
 //!   `tool_geometry` and may carry its own name and notes.
 //! - `tool_geometry`: the cutter. `units` 0 is mm, 1 inches. `tool_type`: 0 ball nose, 1 end
 //!   mill, 2 radiused end mill, 3 V-bit, 4 engraving, 5 tapered ball nose, 6 drill, 8 form tool,
-//!   9 diamond drag. A V-bit's and a drill's angle is the included angle; an engraving tool's and a
-//!   tapered ball nose's is the half (side) angle. `name_format` is the name, or a template such as
+//!   9 diamond drag. `included_angle` is the included angle for every type, as SolidCraft Routing
+//!   keeps it; Aspire shows an engraving tool's and a tapered ball nose's as half of it, the "Side
+//!   Angle (A)" (checked in Aspire 12: a stored 30 shows 15, a stored 10.76 shows 5.38).
+//!   `name_format` is the name, or a template such as
 //!   `{Tool Type} ({Diameter|F}{Units Short})`.
 //! - `tool_entity`: one tool on one machine, for one material or (no material) for any. It points
 //!   at a `tool_cutting_data` row: feeds, speed, pass depth (`stepdown`) and stepover as lengths,
@@ -327,10 +329,9 @@ fn make_tool(t: &Table, g: &[Value], entry_name: &str, entry_notes: &str) -> Res
         1 => (ToolKind::EndMill, 0.0),
         2 if raw("tip_radius") > 0.0 => (ToolKind::BullNose, 0.0),
         2 => (ToolKind::EndMill, 0.0),
-        3 => (ToolKind::VBit, angle),
-        // Engraving and tapered ball nose angles are half angles; SolidCraft Routing's are included.
-        4 => (ToolKind::VBit, angle * 2.0),
-        5 => (ToolKind::TaperedBallNose, angle * 2.0),
+        // Vectric stores the included angle for all three, as SolidCraft Routing keeps it.
+        3 | 4 => (ToolKind::VBit, angle),
+        5 => (ToolKind::TaperedBallNose, angle),
         6 => (ToolKind::Drill, if angle > 0.0 { angle } else { 118.0 }),
         8 => return Err(format!("{name}: a form tool")),
         9 => return Err(format!("{name}: a diamond drag")),
@@ -508,7 +509,8 @@ fn fraction(v: f64) -> Option<String> {
 }
 
 /// A Vectric name format with its placeholders filled in: `{Tool Type}`, `{Diameter}`,
-/// `{Units Short}`, `{Included Angle}`, `{Side Angle}`, `{Flat Diameter}`, `{Tip Radius}`,
+/// `{Units Short}`, `{Included Angle}` (or `{Angle}`), `{Side Angle}` (or `{Half Angle}`: half the
+/// stored included angle, as Aspire shows it), `{Flat Diameter}`, `{Tip Radius}`,
 /// `{Flutes}`, each optionally `|F` (an inch fraction) or `|.N` (N decimals). Placeholders it
 /// can't fill (`{Line Width}`) are dropped.
 fn expand(format: &str, code: i64, unit: i64, t: &Table, g: &[Value]) -> String {
@@ -533,7 +535,8 @@ fn expand(format: &str, code: i64, unit: i64, t: &Table, g: &[Value]) -> String 
             "diameter" => fmt_len(n("diameter"), unit, spec),
             "units short" => (if unit == 1 { "\"" } else { "mm" }).to_string(),
             "units" => (if unit == 1 { "inch" } else { "mm" }).to_string(),
-            "included angle" | "side angle" | "half angle" | "angle" => fmt_num(n("included_angle"), spec),
+            "included angle" | "angle" => fmt_num(n("included_angle"), spec),
+            "side angle" | "half angle" => fmt_num(n("included_angle") / 2.0, spec),
             "flat diameter" => fmt_len(n("flat_diameter"), unit, spec),
             "tip radius" => fmt_len(n("tip_radius"), unit, spec),
             "flutes" | "number of flutes" => fmt_num(n("num_flutes"), Some(".0")),

@@ -20,6 +20,11 @@ release workflow refuses a tag `vX.Y.Z` without a `## X.Y.Z` section.
   single transaction; tools, folders and cutting rows can be added, copied, renamed and removed;
   a page whose copy is out of date is refused rather than overwriting. API under `/api/vtdb`.
 - `camcarve-vault-ui --no-browser` starts the server without opening a browser tab.
+- Fixed: the Vectric import doubled engraving and tapered ball nose angles. Vectric stores the
+  included angle for every type (Aspire 12 shows half of it as the side angle: a stored 30 shows
+  15), so an imported 5.38° tapered ball nose came in at 21.52° included instead of 10.76°. Angles
+  now come over as stored, and a name template's `{Side Angle}` is half of it. The test data had
+  stored side angles, the same mistake, and now stores what Vectric does.
 
 ## 0.4.1
 
