@@ -14,6 +14,12 @@ release workflow refuses a tag `vX.Y.Z` without a `## X.Y.Z` section.
 - `camcarve-vault vtdb add | copy | remove | add-folder | remove-folder | add-cutting | remove-cutting`:
   add, copy and remove tools, folders and cutting-data rows. New rows get Vectric-style UUIDs, copies
   bring every column (and the tool's drill bank), and folder order stays without gaps.
+- The web UI's **Vectric** page (`/vectric`): a folder's `.vtdb` files as Vectric's tree beside a
+  tool editor with fields per tool type, cutting data per material and machine, stepover as a
+  percentage, chip load, and every column under All fields. One Save writes a tool's changes in a
+  single transaction; tools, folders and cutting rows can be added, copied, renamed and removed;
+  a page whose copy is out of date is refused rather than overwriting. API under `/api/vtdb`.
+- `camcarve-vault-ui --no-browser` starts the server without opening a browser tab.
 
 ## 0.4.1
 

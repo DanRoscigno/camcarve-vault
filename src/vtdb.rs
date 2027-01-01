@@ -219,6 +219,8 @@ pub struct Added {
 pub enum Target {
     Geometry(String),
     Cutting(String),
+    /// A tree entry: a folder's name, or a tool entry's own name and notes.
+    Entry(String),
 }
 
 impl Target {
@@ -226,12 +228,13 @@ impl Target {
         match self {
             Target::Geometry(_) => "tool_geometry",
             Target::Cutting(_) => "tool_cutting_data",
+            Target::Entry(_) => "tool_tree_entry",
         }
     }
 
     fn id(&self) -> &str {
         match self {
-            Target::Geometry(id) | Target::Cutting(id) => id,
+            Target::Geometry(id) | Target::Cutting(id) | Target::Entry(id) => id,
         }
     }
 }
@@ -250,6 +253,16 @@ pub struct WriteReport {
     pub changed: Vec<Changed>,
     /// The backup made before this write, when it made one.
     pub backup: Option<PathBuf>,
+}
+
+/// A column as the page needs it: what it holds, and whether an edit may change it.
+#[derive(Debug, Clone, PartialEq, serde::Serialize)]
+pub struct ColumnMeta {
+    pub name: String,
+    /// int, real, text or blob, from the declared type.
+    pub kind: &'static str,
+    pub not_null: bool,
+    pub editable: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -327,6 +340,74 @@ impl Vtdb {
             })
             .map_err(sql_err)?;
         rows.collect::<Result<_, _>>().map_err(sql_err)
+    }
+
+    /// A fingerprint of every row of every table: it changes whenever anything in the database
+    /// does, whoever changed it. (The file's size and date don't say: in WAL mode a change may
+    /// sit in the -wal file.)
+    pub fn fingerprint(&self) -> Result<String, String> {
+        let mut text = String::new();
+        let mut tables = self.tables()?;
+        tables.sort();
+        for t in tables {
+            let mut st = self.conn.prepare(&format!("SELECT * FROM {} ORDER BY rowid", ident(&t))).map_err(sql_err)?;
+            let n = st.column_count();
+            let mut rows = st.query([]).map_err(sql_err)?;
+            text.push_str(&t);
+            text.push('\n');
+            while let Some(r) = rows.next().map_err(sql_err)? {
+                for i in 0..n {
+                    use std::fmt::Write;
+                    let _ = write!(text, "{:?}\u{1f}", r.get_ref(i).map_err(sql_err)?);
+                }
+                text.push('\n');
+            }
+        }
+        Ok(crate::store::fingerprint(&text))
+    }
+
+    /// A table's columns, for a page that edits them: `tool_geometry`, `tool_cutting_data` or
+    /// `tool_tree_entry`.
+    pub fn column_meta(&self, target: &Target) -> Result<Vec<ColumnMeta>, String> {
+        Ok(self
+            .columns(target.table())?
+            .into_iter()
+            .map(|c| {
+                let d = c.decl.to_ascii_uppercase();
+                let kind = if d.contains("INT") {
+                    "int"
+                } else if d.contains("REAL") || d.contains("FLOA") || d.contains("DOUB") {
+                    "real"
+                } else if d.contains("BLOB") {
+                    "blob"
+                } else {
+                    "text"
+                };
+                ColumnMeta { editable: editable(&c), name: c.name, kind, not_null: c.not_null }
+            })
+            .collect())
+    }
+
+    /// Make a folder named `name` in the folder `parent` (None: the top), at its end. Its id.
+    pub fn add_folder_in(&mut self, parent: Option<&str>, name: &str) -> Result<(String, Option<PathBuf>), String> {
+        let name = name.trim();
+        if name.is_empty() || name.contains('/') {
+            return Err("a folder needs a name, without \"/\"".into());
+        }
+        if let Some(p) = parent {
+            if !self.tree()?.iter().any(|n| n.id == p && n.geometry.is_none()) {
+                return Err(format!("no folder with id '{p}'"));
+            }
+        }
+        if self.tree()?.iter().any(|n| n.geometry.is_none() && n.parent.as_deref() == parent && n.name.trim().eq_ignore_ascii_case(name)) {
+            return Err(format!("there is already a folder '{name}' there"));
+        }
+        let id = new_uuid()?;
+        let parent = parent.map(str::to_string);
+        let name = name.to_string();
+        let new = id.clone();
+        let ((), backup) = self.write(|tx| insert_folder(tx, &new, parent.as_deref(), &name))?;
+        Ok((id, backup))
     }
 
     /// The highest Vectric schema version the file has been migrated to, when it says.
@@ -579,6 +660,32 @@ impl Vtdb {
         Ok(WriteReport { changed, backup })
     }
 
+    /// Several `set`s in one transaction: all of them, or none. How many columns changed, and
+    /// the backup when one was made.
+    pub fn set_many(&mut self, sets: &[(Target, Vec<(String, String)>)]) -> Result<(usize, Option<PathBuf>), String> {
+        let mut planned = Vec::new();
+        for (target, changes) in sets.iter().filter(|(_, c)| !c.is_empty()) {
+            let values = self.parse_changes(target.table(), changes)?;
+            let before = self
+                .rows_where(target.table(), Some(("id", target.id())))?
+                .into_iter()
+                .next()
+                .ok_or_else(|| format!("{} has no row '{}'", target.table(), target.id()))?;
+            let differ = values.iter().filter(|(n, v)| Cell::from_ref(ValueRef::from(v)) != *before.get(n)).count();
+            planned.push((target.clone(), values, differ));
+        }
+        if planned.is_empty() {
+            return Err("nothing to change".into());
+        }
+        let ((), backup) = self.write(|tx| {
+            for (target, values, _) in &planned {
+                update_row(tx, target.table(), target.id(), values)?;
+            }
+            Ok(())
+        })?;
+        Ok((planned.iter().map(|(_, _, d)| d).sum(), backup))
+    }
+
     /// Typed values for `changes` to a table's editable columns, or why not.
     fn parse_changes(&self, table: &str, changes: &[(String, String)]) -> Result<Vec<(String, SqlValue)>, String> {
         let cols = self.columns(table)?;
@@ -635,18 +742,7 @@ impl Vtdb {
             let mut parent = parent;
             for name in &rest {
                 let id = new_uuid()?;
-                let order = next_order(tx, parent.as_deref())?;
-                insert_row(
-                    tx,
-                    "tool_tree_entry",
-                    &[
-                        ("id", SqlValue::Text(id.clone())),
-                        ("parent_group_id", parent.clone().map_or(SqlValue::Null, SqlValue::Text)),
-                        ("sibling_order", SqlValue::Integer(order)),
-                        ("name", SqlValue::Text(name.clone())),
-                        ("expanded", SqlValue::Integer(1)),
-                    ],
-                )?;
+                insert_folder(tx, &id, parent.as_deref(), name)?;
                 parent = Some(id);
             }
             Ok(parent)
@@ -657,11 +753,12 @@ impl Vtdb {
     /// Remove an empty folder.
     pub fn remove_folder(&mut self, spec: &str) -> Result<Option<PathBuf>, String> {
         let id = self.find_folder(spec)?.ok_or("the top of the tree isn't a folder that can be removed")?;
+        let name = self.tree()?.into_iter().find(|n| n.id == id).map(|n| n.name).unwrap_or_default();
         let inside: i64 =
             self.conn.query_row("SELECT COUNT(*) FROM tool_tree_entry WHERE parent_group_id = ?1", [&id], |r| r.get(0)).map_err(sql_err)?;
         if inside > 0 {
             return Err(format!(
-                "the folder '{spec}' isn't empty ({inside} {} in it); move or remove them first",
+                "the folder '{name}' isn't empty ({inside} {} in it); move or remove them first",
                 if inside == 1 { "entry" } else { "entries" }
             ));
         }
@@ -811,8 +908,9 @@ impl Vtdb {
     }
 
     /// Give a tool cutting data for a machine and a material (None: any material, the
-    /// machine-wide row). It starts as a copy of `from` when given, else empty in the tool's own
-    /// units, then takes `changes`.
+    /// machine-wide row). It starts as a copy of `from` when given (one of the tool's rows by its
+    /// entity id, or its row for that material, or None for any, on this machine), else empty in
+    /// the tool's own units, then takes `changes`.
     pub fn add_cutting(
         &mut self,
         key: &str,
@@ -832,9 +930,17 @@ impl Vtdb {
         {
             return Err(format!("'{}' already has cutting data for {what}; change it with set", tool.tool.name));
         }
+        // The row to copy: one of the tool's rows by its entity id (any machine's), or by its
+        // material on this machine.
         let source = match from {
             None => None,
-            Some(m) => Some(tool.cutting_for(m, Some(&machine.id))?.data.get("id").as_str().unwrap_or_default().to_string()),
+            Some(m) => {
+                let row = match m.and_then(|id| tool.cutting.iter().find(|c| c.entity == id)) {
+                    Some(r) => r,
+                    None => tool.cutting_for(m, Some(&machine.id))?,
+                };
+                Some(row.data.get("id").as_str().unwrap_or_default().to_string())
+            }
         };
         let values = self.parse_changes("tool_cutting_data", changes)?;
         // Vectric's own units codes: inches and in/min for an inch tool, mm and mm/min for a mm one.
@@ -882,7 +988,7 @@ impl Vtdb {
         Ok(backup)
     }
 
-    /// The backup for today, when there is none yet: `NAME.vtdb.YYYY-MM-DD.bak` beside the file.
+    /// The backup for today (UTC), when there is none yet: `NAME.vtdb.YYYY-MM-DD.bak` beside the file.
     pub fn backup_path(&self) -> PathBuf {
         let name = self.path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_else(|| "tools.vtdb".into());
         self.path.with_file_name(format!("{name}.{}.bak", today()))
@@ -1052,6 +1158,22 @@ fn insert_entry(conn: &Connection, id: &str, parent: Option<&str>, order: i64, g
     )
 }
 
+/// A folder entry at the end of `parent`.
+fn insert_folder(conn: &Connection, id: &str, parent: Option<&str>, name: &str) -> Result<(), String> {
+    let order = next_order(conn, parent)?;
+    insert_row(
+        conn,
+        "tool_tree_entry",
+        &[
+            ("id", SqlValue::Text(id.to_string())),
+            ("parent_group_id", parent_value(parent)),
+            ("sibling_order", SqlValue::Integer(order)),
+            ("name", SqlValue::Text(name.to_string())),
+            ("expanded", SqlValue::Integer(1)),
+        ],
+    )
+}
+
 /// Remove a tree entry and close the gap it leaves among its siblings.
 fn remove_entry(conn: &Connection, id: &str) -> Result<(), String> {
     let (parent, order): (Option<String>, i64) = conn
@@ -1070,7 +1192,11 @@ fn remove_entry(conn: &Connection, id: &str) -> Result<(), String> {
 
 /// Remove an entity and its cutting data, unless another entity shares that cutting data.
 fn remove_cutting_row(conn: &Connection, entity: &str) -> Result<(), String> {
-    let cut: String = conn.query_row("SELECT tool_cutting_data_id FROM tool_entity WHERE id = ?1", [entity], |r| r.get(0)).map_err(sql_err)?;
+    let cut: String = conn
+        .query_row("SELECT tool_cutting_data_id FROM tool_entity WHERE id = ?1", [entity], |r| r.get(0))
+        .optional()
+        .map_err(sql_err)?
+        .ok_or_else(|| format!("no cutting data '{entity}' in this database"))?;
     exec(conn, "DELETE FROM tool_entity WHERE id = ?1", &[SqlValue::Text(entity.to_string())])?;
     if ids_where(conn, "tool_entity", "tool_cutting_data_id", &cut)?.is_empty() {
         exec(conn, "DELETE FROM tool_cutting_data WHERE id = ?1", &[SqlValue::Text(cut)])?;

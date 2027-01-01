@@ -57,10 +57,30 @@
 //!                                      material, orphan cutting rows, unused materials, and the
 //!                                      name-list gaps (Coherence)
 //!
+//! The folder's Vectric tool databases (.vtdb), edited in place (`crate::vtdb`), on the page
+//! at /vectric. Each database's version is `tag` in its replies; a change sends it as `If-Match`
+//! and is refused with 409 when anything in the database changed since. Changes reply with the
+//! new `tag`, and `backup` when the change made the day's backup.
+//!   GET    /api/vtdb                   the .vtdb files -> {"files": [{"name", "ok", "tools"|"error"}]}
+//!   GET    /api/vtdb/NAME              the tree, machines, materials and editable columns
+//!   GET    /api/vtdb/NAME/tool/ID      one tool: geometry and cutting rows
+//!   POST   /api/vtdb/NAME/set          {"table": geometry|cutting|entry, "id", "changes": {COL: text}}
+//!   POST   /api/vtdb/NAME/save         {"sets": [such changes]}: all in one transaction
+//!   POST   /api/vtdb/NAME/add          {"folder": ID|null, "changes"}          -> {"id"}
+//!   POST   /api/vtdb/NAME/copy         {"id", "folder"?: ID|null, "name"?}     -> {"id"}
+//!   POST   /api/vtdb/NAME/remove       {"id"}
+//!   POST   /api/vtdb/NAME/add-folder   {"parent": ID|null, "name"}            -> {"id"}
+//!   POST   /api/vtdb/NAME/remove-folder {"id"}
+//!   POST   /api/vtdb/NAME/add-cutting  {"id", "machine", "material": ID|null, "from"?: ID|null,
+//!                                      "from_row"?: ENTITY, "changes"?}  a copy of a material's row
+//!                                      on that machine, or of any of the tool's rows
+//!   POST   /api/vtdb/NAME/remove-cutting {"entity"}
+//!
 //! A request that changes a database may send `If-Match` with the ETag its page loaded; when
 //! the file has changed since (another tab, the CLI, SolidCraft Routing), it is refused with 409 and
 //! nothing is written.
 
+use std::collections::BTreeMap;
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{TcpListener, TcpStream};
 use std::path::{Path, PathBuf};
@@ -79,6 +99,7 @@ use crate::store;
 
 const INDEX_HTML: &str = include_str!("../ui/index.html");
 const LOGO_SVG: &str = include_str!("../ui/logo.svg");
+const VECTRIC_HTML: &str = include_str!("../ui/vectric.html");
 
 /// The largest request body accepted. A picked database file is the biggest thing the UI sends;
 /// a few hundred tools are well under 1 MiB.
@@ -304,6 +325,7 @@ fn handle(mut stream: TcpStream, dir: &Path, port: u16) {
     match (req.method.as_str(), segs.as_slice()) {
         ("GET", []) => respond(&mut stream, "200 OK", "text/html; charset=utf-8", "", INDEX_HTML.as_bytes()),
         ("GET", ["logo.svg"]) => respond(&mut stream, "200 OK", "image/svg+xml", "", LOGO_SVG.as_bytes()),
+        ("GET", ["vectric"]) => respond(&mut stream, "200 OK", "text/html; charset=utf-8", "", VECTRIC_HTML.as_bytes()),
         ("GET", ["api", "db", name]) => match get_db(dir, name) {
             Ok((lib, tag)) => json_response(&mut stream, "200 OK", &format!("ETag: \"{tag}\"\r\n"), &lib),
             Err(ApiError(status, m)) => json_response(&mut stream, status, "", &serde_json::json!({ "error": m })),
@@ -542,6 +564,7 @@ fn route(dir: &Path, req: &Request, segs: &[&str]) -> ApiResult {
             std::fs::remove_file(&path).map_err(|e| format!("{} can't be deleted: {e}", path.display()))?;
             Ok(ok())
         }
+        (_, ["api", "vtdb", rest @ ..]) => vtdb_route(dir, req, rest, if_match),
         _ => Err(ApiError("404 Not Found", "no such endpoint".into())),
     }
 }
@@ -1133,4 +1156,229 @@ fn base64(text: &str) -> Result<Vec<u8>, String> {
 
 fn file_name(path: &Path) -> String {
     path.file_name().unwrap_or_default().to_string_lossy().into_owned()
+}
+
+// ------------------------------------------------------------- vectric ----
+
+/// A .vtdb in the folder, by file name: no paths, and `.vtdb` added when left off.
+fn vtdb_path(dir: &Path, name: &str) -> Result<PathBuf, String> {
+    let name = name.trim();
+    if name.is_empty() || name.contains(['/', '\\', '\0']) || name.contains("..") || name.starts_with('.') {
+        return Err(format!("'{name}' is not a usable file name"));
+    }
+    let name = if name.to_ascii_lowercase().ends_with(".vtdb") { name.to_string() } else { format!("{name}.vtdb") };
+    Ok(dir.join(name))
+}
+
+fn list_vtdbs(dir: &Path) -> ApiResult {
+    let entries = std::fs::read_dir(dir).map_err(|e| format!("{} can't be read: {e}", dir.display()))?;
+    let mut names: Vec<String> = entries
+        .filter_map(|e| e.ok())
+        .map(|e| e.file_name().to_string_lossy().into_owned())
+        .filter(|n| !n.starts_with('.') && n.to_ascii_lowercase().ends_with(".vtdb"))
+        .collect();
+    names.sort_by_key(|n| n.to_lowercase());
+    let files: Vec<serde_json::Value> = names
+        .into_iter()
+        .map(|name| match crate::vtdb::Vtdb::open(&dir.join(&name)).and_then(|db| db.tools()) {
+            Ok(tools) => serde_json::json!({ "name": name, "ok": true, "tools": tools.len() }),
+            Err(e) => serde_json::json!({ "name": name, "ok": false, "error": e }),
+        })
+        .collect();
+    Ok(serde_json::json!({ "files": files }))
+}
+
+fn vtdb_whole(db: &crate::vtdb::Vtdb, name: &str) -> ApiResult {
+    use crate::vtdb::Target;
+    let t = |target| db.column_meta(&target);
+    Ok(serde_json::json!({
+        "name": name,
+        "tag": db.fingerprint()?,
+        "schema_version": db.schema_version()?,
+        "outline": db.outline()?,
+        "machines": db.machines()?,
+        "materials": db.materials()?,
+        "columns": {
+            "geometry": t(Target::Geometry(String::new()))?,
+            "cutting": t(Target::Cutting(String::new()))?,
+            "entry": t(Target::Entry(String::new()))?,
+        },
+    }))
+}
+
+#[derive(Deserialize)]
+struct VtdbSet {
+    table: String,
+    id: String,
+    changes: BTreeMap<String, String>,
+}
+
+#[derive(Deserialize)]
+struct VtdbSave {
+    sets: Vec<VtdbSet>,
+}
+
+fn vtdb_target(table: &str, id: String) -> Result<crate::vtdb::Target, String> {
+    use crate::vtdb::Target;
+    match table {
+        "geometry" => Ok(Target::Geometry(id)),
+        "cutting" => Ok(Target::Cutting(id)),
+        "entry" => Ok(Target::Entry(id)),
+        other => Err(format!("bad request: no table '{other}'")),
+    }
+}
+
+#[derive(Deserialize)]
+struct VtdbAdd {
+    folder: Option<String>,
+    changes: BTreeMap<String, String>,
+}
+
+#[derive(Deserialize)]
+struct VtdbCopy {
+    id: String,
+    /// Left out: just after the original; null: the top; an id: that folder.
+    #[serde(default)]
+    folder: Option<serde_json::Value>,
+    name: Option<String>,
+}
+
+#[derive(Deserialize)]
+struct VtdbId {
+    id: String,
+}
+
+#[derive(Deserialize)]
+struct VtdbFolder {
+    parent: Option<String>,
+    name: String,
+}
+
+#[derive(Deserialize)]
+struct VtdbCutting {
+    id: String,
+    machine: String,
+    material: Option<String>,
+    /// Left out: an empty row; null: a copy of the machine-wide row; an id: of that material's.
+    #[serde(default)]
+    from: Option<serde_json::Value>,
+    /// A copy of this row of the tool's (an entity id), on whichever machine.
+    from_row: Option<String>,
+    #[serde(default)]
+    changes: BTreeMap<String, String>,
+}
+
+#[derive(Deserialize)]
+struct VtdbEntity {
+    entity: String,
+}
+
+/// null or a string, from a field that may also be left out.
+fn null_or_id(v: &serde_json::Value, what: &str) -> Result<Option<String>, String> {
+    match v {
+        serde_json::Value::Null => Ok(None),
+        serde_json::Value::String(s) => Ok(Some(s.clone())),
+        _ => Err(format!("bad request: {what} is an id or null")),
+    }
+}
+
+fn vtdb_route(dir: &Path, req: &Request, segs: &[&str], if_match: Option<&str>) -> ApiResult {
+    use crate::vtdb::Vtdb;
+    let pairs = |m: &BTreeMap<String, String>| m.iter().map(|(k, v)| (k.clone(), v.clone())).collect::<Vec<_>>();
+    match (req.method.as_str(), segs) {
+        ("GET", []) => list_vtdbs(dir),
+        ("GET", [name]) => {
+            let db = Vtdb::open(&vtdb_path(dir, name)?).map_err(not_found)?;
+            vtdb_whole(&db, name)
+        }
+        ("GET", [name, "tool", id]) => {
+            let db = Vtdb::open(&vtdb_path(dir, name)?).map_err(not_found)?;
+            let mut v = serde_json::to_value(db.tool(id)?).map_err(|e| e.to_string())?;
+            v["tag"] = serde_json::json!(db.fingerprint()?);
+            Ok(v)
+        }
+        ("POST", [name, action]) => {
+            let path = vtdb_path(dir, name)?;
+            let _guard = write_lock();
+            let mut db = Vtdb::open(&path).map_err(not_found)?;
+            if if_match.is_some_and(|tag| db.fingerprint().ok().as_deref() != Some(tag)) {
+                return Err(ApiError(
+                    "409 Conflict",
+                    format!(
+                        "{} has changed since this page loaded it (another tab, the command line, or Vectric); nothing was saved",
+                        file_name(&path)
+                    ),
+                ));
+            }
+            let (mut reply, backup) = match *action {
+                "set" => {
+                    let b: VtdbSet = body(req)?;
+                    let r = db.set(&vtdb_target(&b.table, b.id)?, &pairs(&b.changes))?;
+                    (serde_json::json!({ "changed": r.changed.len() }), r.backup)
+                }
+                "save" => {
+                    let b: VtdbSave = body(req)?;
+                    let mut sets = Vec::new();
+                    for s in b.sets {
+                        sets.push((vtdb_target(&s.table, s.id)?, pairs(&s.changes)));
+                    }
+                    let (changed, backup) = db.set_many(&sets)?;
+                    (serde_json::json!({ "changed": changed }), backup)
+                }
+                "add" => {
+                    let b: VtdbAdd = body(req)?;
+                    let a = db.add_tool(b.folder, &pairs(&b.changes))?;
+                    (serde_json::json!({ "id": a.geometry }), a.backup)
+                }
+                "copy" => {
+                    let b: VtdbCopy = body(req)?;
+                    let folder = b.folder.as_ref().map(|v| null_or_id(v, "folder")).transpose()?;
+                    let name = b.name.as_deref().map(str::trim).filter(|n| !n.is_empty());
+                    let a = db.copy_tool(&b.id, folder, name)?;
+                    (serde_json::json!({ "id": a.geometry }), a.backup)
+                }
+                "remove" => {
+                    let b: VtdbId = body(req)?;
+                    (serde_json::json!({}), db.remove_tool(&b.id)?)
+                }
+                "add-folder" => {
+                    let b: VtdbFolder = body(req)?;
+                    let (id, backup) = db.add_folder_in(b.parent.as_deref(), &b.name)?;
+                    (serde_json::json!({ "id": id }), backup)
+                }
+                "remove-folder" => {
+                    let b: VtdbId = body(req)?;
+                    (serde_json::json!({}), db.remove_folder(&b.id)?)
+                }
+                "add-cutting" => {
+                    let b: VtdbCutting = body(req)?;
+                    let from = b.from.as_ref().map(|v| null_or_id(v, "from")).transpose()?;
+                    let from = match &b.from_row {
+                        Some(row) => Some(Some(row.as_str())),
+                        None => from.as_ref().map(|m| m.as_deref().or(Some("any"))),
+                    };
+                    let a = db.add_cutting(&b.id, Some(&b.machine), b.material.as_deref(), from, &pairs(&b.changes))?;
+                    (serde_json::json!({}), a.backup)
+                }
+                "remove-cutting" => {
+                    let b: VtdbEntity = body(req)?;
+                    (serde_json::json!({}), db.remove_cutting(&b.entity)?)
+                }
+                _ => return Err(ApiError("404 Not Found", "no such endpoint".into())),
+            };
+            reply["ok"] = serde_json::json!(true);
+            reply["tag"] = serde_json::json!(db.fingerprint()?);
+            reply["backup"] = serde_json::json!(backup.map(|b| file_name(&b)));
+            Ok(reply)
+        }
+        _ => Err(ApiError("404 Not Found", "no such endpoint".into())),
+    }
+}
+
+fn not_found(e: String) -> ApiError {
+    if e.ends_with("doesn't exist") {
+        ApiError("404 Not Found", e)
+    } else {
+        ApiError("400 Bad Request", e)
+    }
 }
