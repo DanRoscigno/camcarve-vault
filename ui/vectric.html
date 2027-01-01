@@ -59,7 +59,9 @@ input[readonly] { color: var(--dim); }
 .node.drop-after { box-shadow: inset 0 -2px 0 var(--accent); }
 .node.drop-into { background: var(--panel2); outline: 1px dashed var(--accent); outline-offset: -1px; }
 .node.dragging { opacity: .45; }
-.sidefoot { border-top: 1px solid var(--line); padding: 10px 12px; display: flex; gap: 6px; }
+.sidefoot { border-top: 1px solid var(--line); padding: 10px 12px; display: flex; flex-wrap: wrap; gap: 6px; }
+.sidefoot button { flex: 1; white-space: nowrap; }
+.sidefoot #btnSetup { flex-basis: 100%; }
 
 #main { overflow-y: auto; min-width: 0; }
 .center { display: flex; flex-direction: column; align-items: center; justify-content: center; height: 100%; gap: 12px;
@@ -92,6 +94,14 @@ label.f.full { grid-column: 1 / -1; }
 .chip { padding: 5px 10px; font-size: 12.5px; border-radius: 999px; }
 .chip.sel { border-color: var(--accent); color: var(--accent); }
 .chip.edited::after { content: " •"; color: var(--amber); }
+.setrow { display: flex; gap: 8px; align-items: center; padding: 6px 0; border-top: 1px solid var(--line); }
+.setrow:first-of-type { border-top: 0; }
+.setrow input { flex: 1; }
+.setrow .uses { font-size: 12px; color: var(--dim); white-space: nowrap; min-width: 110px; }
+.machine { border-top: 1px solid var(--line); padding: 12px 0; }
+.machine:first-of-type { border-top: 0; padding-top: 0; }
+.machine .acts { display: flex; gap: 8px; align-items: center; margin-top: 10px; }
+.machine .acts .uses { font-size: 12px; color: var(--dim); margin-right: auto; }
 .none { color: var(--dim); font-size: 13px; padding: 4px 0 10px; }
 .rowbtns { display: flex; gap: 8px; margin-top: 12px; }
 details.all summary { cursor: pointer; color: var(--dim); font-size: 12px; text-transform: uppercase; letter-spacing: .8px; font-weight: 600; }
@@ -123,13 +133,14 @@ dialog p { color: var(--dim); margin: 0 0 14px; }
     <div class="filebar">
       <label>Tool database (.vtdb)<select id="filePick"></select></label>
       <div id="fileSub" class="sub"></div>
-      <div class="caution">Close Aspire and VCarve before editing: they may save their copy over your changes.</div>
+      <div class="caution">Close Aspire's and VCarve's Tool Database window and tool pickers before editing: the file is refused while they have it open.</div>
     </div>
     <input id="search" type="search" placeholder="Search tools…" aria-label="Search tools" autocomplete="off">
     <div id="tree" role="tree" aria-label="Tools"></div>
     <div class="sidefoot">
       <button id="btnAddTool" class="primary">＋ Tool</button>
       <button id="btnAddFolder">＋ Folder</button>
+      <button id="btnSetup" title="Machines and materials">Machines &amp; materials</button>
     </div>
   </aside>
   <main id="main">
@@ -182,7 +193,7 @@ let files = [];
 let fileName = localStorage.getItem("vtdb.file") || null;
 let db = null;          // the whole database: outline, machines, materials, columns
 let tag = null;         // its version, sent with every change
-let sel = null;         // {kind: "tool"|"folder", id}
+let sel = null;         // {kind: "tool"|"folder", id}, or {kind: "setup", id: "all"}: machines and materials
 let tool = null;        // the selected tool in full
 let cutSel = null;      // the selected cutting row's entity id
 let edits = { geometry: {}, entry: {}, cutting: {} }; // column -> text, per table (cutting: per row id)
@@ -520,7 +531,7 @@ function saveHash() {
 function readHash() {
   const p = new URLSearchParams(location.hash.slice(1));
   let s = null;
-  for (const kind of ["tool", "folder"]) if (p.get(kind)) s = { kind, id: p.get(kind) };
+  for (const kind of ["tool", "folder", "setup"]) if (p.get(kind)) s = { kind, id: p.get(kind) };
   return { file: p.get("file"), sel: s };
 }
 // An address changed by hand (or a bookmark opened in this tab) moves the page there.
@@ -545,7 +556,7 @@ function renderAll(error) {
   const f = files.find((x) => x.name === fileName);
   $("#fileSub").textContent = db ? `${db.outline.filter((l) => l.kind === "tool").length} tools · ${db.machines.length} machine(s) · ${db.materials.length} material(s)` +
     (db.schema_version ? ` · Vectric schema ${db.schema_version}` : "") : "";
-  $("#btnAddTool").disabled = $("#btnAddFolder").disabled = !db;
+  $("#btnAddTool").disabled = $("#btnAddFolder").disabled = $("#btnSetup").disabled = !db;
   const v = $("#view");
   if (!fileName) {
     v.innerHTML = `<div class="center"><h2>No Vectric tool databases here</h2><p>Put a <code>.vtdb</code> in this folder (for example a copy of Aspire's or VCarve's tool database), then reload.</p></div>`;
@@ -557,6 +568,7 @@ function renderAll(error) {
   }
   if (!db) { v.innerHTML = ""; return; }
   if (sel?.kind === "folder") return renderFolder();
+  if (sel?.kind === "setup") return renderSetup();
   if (sel?.kind === "tool" && tool) return renderTool();
   v.innerHTML = `<div class="center"><h2>${esc(fileName)}</h2><p>Pick a tool or a folder on the left.</p></div>`;
 }
@@ -596,6 +608,104 @@ function renderFolder() {
     if (!confirm(`Remove the empty folder "${l.name}"?`)) return;
     await change("remove-folder", { id: sel.id }, "Folder removed");
     await refresh(null);
+  };
+}
+
+// ------------------------------------------------- machines and materials ----
+const MACHINE_FIELDS = [["name", "Name"], ["make", "Make"], ["model", "Model"], ["controller_type", "Controller"],
+  ["dimensions_units", "Size units"], ["max_width", "Width (X)"], ["max_height", "Height (Y)"]];
+const usesText = (n) => `${n} cutting row${n === 1 ? "" : "s"}`;
+
+function renderSetup() {
+  const uses = (kind, id) => db.uses[kind][id] || 0;
+  const field = (m, [c, label]) => {
+    if (!has("machine", c)) return "";
+    const v = cellText(m[c]);
+    const input = c === "dimensions_units"
+      ? `<select data-m="${esc(m.id)}" data-c="${c}" data-was="${esc(v)}">${opts([["", "—"], ["0", "mm"], ["1", "inches"]], v)}</select>`
+      : `<input data-m="${esc(m.id)}" data-c="${c}" data-was="${esc(v)}" value="${esc(v)}" ${c === "name" ? "required" : ""}>`;
+    return `<label class="f${c === "name" ? " full" : ""}">${label}${input}</label>`;
+  };
+  const machine = (m) => {
+    const n = uses("machine", m.id);
+    return `<div class="machine" data-machine="${esc(m.id)}">
+      <div class="grid2">${MACHINE_FIELDS.map((f) => field(m, f)).join("")}</div>
+      <div class="acts"><span class="uses">${usesText(n)}</span>
+        <button data-save-machine="${esc(m.id)}" disabled>Save</button>
+        <button class="danger" data-remove-machine="${esc(m.id)}" ${n ? `disabled title="Tools have cutting data for it; remove those rows first"` : ""}>Remove</button></div>
+    </div>`;
+  };
+  const material = (m) => {
+    const n = uses("material", m.id);
+    return `<div class="setrow" data-material="${esc(m.id)}">
+      <input data-mat="${esc(m.id)}" data-was="${esc(m.name)}" value="${esc(m.name)}" aria-label="Material name">
+      <span class="uses">${usesText(n)}</span>
+      <button data-rename-material="${esc(m.id)}" disabled>Rename</button>
+      <button class="danger" data-remove-material="${esc(m.id)}" ${n ? `disabled title="Tools have cutting data for it; remove those rows first"` : ""}>Remove</button>
+    </div>`;
+  };
+  $("#view").innerHTML = `
+    <div class="edhead"><h2 class="titleinput" style="border:0">Machines &amp; materials</h2></div>
+    <div class="where">${esc(fileName)}</div>
+    <div class="edbody">
+      <section><h3>Machines</h3>
+        <p class="calc">The machines this database keeps cutting data for. Aspire keeps the rest of a machine's setup (its post processor, for one) outside the tool database; new machines come from there.</p>
+        ${db.machine_rows.length ? db.machine_rows.map(machine).join("") : `<p class="none">None: add one in Vectric.</p>`}
+      </section>
+      <section><h3>Materials</h3>
+        ${db.materials.length ? db.materials.map(material).join("") : `<p class="none">None yet.</p>`}
+        <div class="setrow"><input id="newMaterial" placeholder="New material, such as Baltic Birch" aria-label="New material name">
+          <button id="btnAddMaterial" class="primary" disabled>Add</button></div>
+      </section>
+    </div>`;
+  const v = $("#view");
+  const machineChanges = (id) => {
+    const out = {};
+    v.querySelectorAll(`[data-m="${CSS.escape(id)}"]`).forEach((i) => { if (i.value !== i.dataset.was) out[i.dataset.c] = i.value; });
+    return out;
+  };
+  v.oninput = (e) => {
+    const i = e.target;
+    i.classList.toggle("changed", i.dataset.was !== undefined && i.value !== i.dataset.was);
+    if (i.dataset.m) {
+      const ch = machineChanges(i.dataset.m);
+      v.querySelector(`[data-save-machine="${CSS.escape(i.dataset.m)}"]`).disabled = !Object.keys(ch).length || ("name" in ch && !ch.name.trim());
+    }
+    if (i.dataset.mat) v.querySelector(`[data-rename-material="${CSS.escape(i.dataset.mat)}"]`).disabled = !i.value.trim() || i.value.trim() === i.dataset.was;
+    if (i.id === "newMaterial") $("#btnAddMaterial").disabled = !i.value.trim();
+  };
+  v.onchange = v.oninput;
+  const addMaterial = async () => {
+    const name = $("#newMaterial").value.trim();
+    if (!name) return;
+    try { await change("add-material", { name }, `Added the material "${name}"`); await refresh(); } catch { /* reported */ }
+  };
+  $("#newMaterial").onkeydown = (e) => { if (e.key === "Enter") addMaterial(); };
+  v.onclick = async (e) => {
+    const b = e.target.closest("button");
+    if (!b || b.disabled) return;
+    const d = b.dataset;
+    const nameOf = (list, id) => list.find((x) => x.id === id)?.name || "";
+    try {
+      if (b.id === "btnAddMaterial") return addMaterial();
+      if (d.saveMachine) {
+        const ch = machineChanges(d.saveMachine);
+        if ("name" in ch) ch.name = ch.name.trim();
+        await change("set", { table: "machine", id: d.saveMachine, changes: ch }, "Machine saved");
+      } else if (d.removeMachine) {
+        const n = nameOf(db.machines, d.removeMachine);
+        if (!confirm(`Remove the machine "${n}" from this tool database?`)) return;
+        await change("remove-machine", { id: d.removeMachine }, `Removed the machine "${n}"`);
+      } else if (d.renameMaterial) {
+        const name = v.querySelector(`[data-mat="${CSS.escape(d.renameMaterial)}"]`).value.trim();
+        await change("set", { table: "material", id: d.renameMaterial, changes: { name } }, `Renamed to "${name}"`);
+      } else if (d.removeMaterial) {
+        const n = nameOf(db.materials, d.removeMaterial);
+        if (!confirm(`Remove the material "${n}"?`)) return;
+        await change("remove-material", { id: d.removeMaterial }, `Removed the material "${n}"`);
+      } else return;
+      await refresh();
+    } catch { /* reported */ }
   };
 }
 
@@ -824,6 +934,14 @@ function targetFolder() {
   return found;
 }
 const folderPath = (id) => { const l = db.outline.find((x) => x.kind === "folder" && x.id === id); return l ? [...l.path, l.name].join(" / ") : "the top"; };
+
+$("#btnSetup").onclick = () => {
+  if (!leaveOk()) return;
+  sel = { kind: "setup", id: "all" };
+  tool = null;
+  edits = { geometry: {}, entry: {}, cutting: {} };
+  renderAll();
+};
 
 $("#btnAddFolder").onclick = async () => {
   if (!leaveOk()) return;

@@ -252,6 +252,10 @@ pub enum Target {
     Cutting(String),
     /// A tree entry: a folder's name, or a tool entry's own name and notes.
     Entry(String),
+    /// A machine's name and details (make, model, controller, size, ...).
+    Machine(String),
+    /// A material's name.
+    Material(String),
 }
 
 impl Target {
@@ -260,12 +264,14 @@ impl Target {
             Target::Geometry(_) => "tool_geometry",
             Target::Cutting(_) => "tool_cutting_data",
             Target::Entry(_) => "tool_tree_entry",
+            Target::Machine(_) => "machine",
+            Target::Material(_) => "material",
         }
     }
 
     fn id(&self) -> &str {
         match self {
-            Target::Geometry(id) | Target::Cutting(id) | Target::Entry(id) => id,
+            Target::Geometry(id) | Target::Cutting(id) | Target::Entry(id) | Target::Machine(id) | Target::Material(id) => id,
         }
     }
 }
@@ -714,6 +720,7 @@ impl Vtdb {
         }
         let table = target.table();
         let values = self.parse_changes(table, changes)?;
+        self.check_name(target, &values)?;
         let before =
             self.rows_where(table, Some(("id", target.id())))?.into_iter().next().ok_or_else(|| format!("{table} has no row '{}'", target.id()))?;
         let id = target.id().to_string();
@@ -735,6 +742,7 @@ impl Vtdb {
         let mut planned = Vec::new();
         for (target, changes) in sets.iter().filter(|(_, c)| !c.is_empty()) {
             let values = self.parse_changes(target.table(), changes)?;
+            self.check_name(target, &values)?;
             let before = self
                 .rows_where(target.table(), Some(("id", target.id())))?
                 .into_iter()
@@ -773,6 +781,91 @@ impl Vtdb {
             values.push((c.name.clone(), parse_value(c, &alias(&c.name, text))?));
         }
         Ok(values)
+    }
+
+    /// A machine's or material's new name: not blank, and no other's, ignoring case (Vectric's
+    /// column is UNIQUE, and the Vault finds them by name ignoring case).
+    fn check_name(&self, target: &Target, values: &[(String, SqlValue)]) -> Result<(), String> {
+        let (Target::Machine(id) | Target::Material(id)) = target else { return Ok(()) };
+        let Some((_, v)) = values.iter().find(|(n, _)| n == "name") else { return Ok(()) };
+        let SqlValue::Text(name) = v else { return Err("a name can't be empty".into()) };
+        self.name_is_free(target.table(), name, Some(id))
+    }
+
+    fn name_is_free(&self, table: &str, name: &str, except: Option<&str>) -> Result<(), String> {
+        if name.trim().is_empty() {
+            return Err(format!("a {table}'s name can't be blank"));
+        }
+        if name.trim() != name {
+            return Err(format!("'{name}' starts or ends with a space; give the name without it"));
+        }
+        match self.names(table)?.into_iter().find(|n| n.name.eq_ignore_ascii_case(name) && Some(n.id.as_str()) != except) {
+            Some(other) => Err(format!("there is already a {table} called '{}'", other.name)),
+            None => Ok(()),
+        }
+    }
+
+    /// A machine by id or name, with every column.
+    pub fn machine(&self, key: &str) -> Result<Row, String> {
+        let m = self.find_named("machine", key)?;
+        self.rows_where("machine", Some(("id", &m.id)))?.into_iter().next().ok_or_else(|| format!("no machine '{key}'"))
+    }
+
+    pub fn find_machine(&self, key: &str) -> Result<Named, String> {
+        self.find_named("machine", key)
+    }
+
+    pub fn find_material(&self, key: &str) -> Result<Named, String> {
+        self.find_named("material", key)
+    }
+
+    /// How many cutting rows each machine or material has, by id (`table` "machine" or "material").
+    pub fn uses(&self, table: &str) -> Result<BTreeMap<String, i64>, String> {
+        let col = match table {
+            "machine" => "machine_id",
+            "material" => "material_id",
+            _ => return Err(format!("no uses for {table}")),
+        };
+        let sql = format!("SELECT {col}, COUNT(*) FROM tool_entity WHERE {col} IS NOT NULL GROUP BY {col}");
+        let mut st = self.conn.prepare(&sql).map_err(sql_err)?;
+        let rows = st.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?))).map_err(sql_err)?;
+        rows.collect::<Result<_, _>>().map_err(sql_err)
+    }
+
+    /// A new material, for cutting rows to use. Its id, and the backup when one was made.
+    pub fn add_material(&mut self, name: &str) -> Result<(String, Option<PathBuf>), String> {
+        self.name_is_free("material", name, None)?;
+        let id = new_uuid()?;
+        let row = [("id", SqlValue::Text(id.clone())), ("name", SqlValue::Text(name.to_string()))];
+        let ((), backup) = self.write(|tx| insert_row(tx, "material", &row))?;
+        Ok((id, backup))
+    }
+
+    /// Remove a material no cutting row uses. Its name, and the backup when one was made.
+    pub fn remove_material(&mut self, key: &str) -> Result<(String, Option<PathBuf>), String> {
+        self.remove_unused("material", key)
+    }
+
+    /// Remove a machine no cutting row uses. Its name, and the backup when one was made. (Aspire
+    /// keeps its machine setup outside the tool database; this removes only the tool database's
+    /// row.)
+    pub fn remove_machine(&mut self, key: &str) -> Result<(String, Option<PathBuf>), String> {
+        self.remove_unused("machine", key)
+    }
+
+    fn remove_unused(&mut self, table: &str, key: &str) -> Result<(String, Option<PathBuf>), String> {
+        let n = self.find_named(table, key)?;
+        let used = self.uses(table)?.get(&n.id).copied().unwrap_or(0);
+        if used > 0 {
+            let s = if used == 1 { "" } else { "s" };
+            return Err(format!("'{}' has {used} cutting row{s}: remove them first (remove-cutting), or keep the {table}", n.name));
+        }
+        let id = n.id.clone();
+        let ((), backup) = self.write(|tx| {
+            exec(tx, &format!("DELETE FROM {} WHERE id = ?1", ident(table)), &[SqlValue::Text(id)])?;
+            Ok(())
+        })?;
+        Ok((n.name, backup))
     }
 
     /// Run one change: the day's backup first, then `f` in a transaction committed only if
