@@ -5,7 +5,7 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
-use camcarve_vault::vtdb::{Cell, Dest, Target, Vtdb};
+use camcarve_vault::vtdb::{Cell, Dest, MaterialPick, Target, Vtdb};
 use rusqlite::Connection;
 
 const SCHEMA: &str = include_str!("data/vectric-v12.sql");
@@ -657,5 +657,94 @@ fn cli_machines_and_materials() {
         let (ok, _, err) = run(&args);
         assert!(!ok && err.contains(why), "{args:?}: {err}");
     }
+    assert_tidy(&path);
+}
+
+fn machine_rows(path: &Path, machine: &str) -> Vec<String> {
+    let conn = Connection::open(path).unwrap();
+    let mut st = conn
+        .prepare(
+            "SELECT e.tool_geometry_id || '/' || coalesce(e.material_id, 'any') || ' feed ' || coalesce(c.feed_rate, 0) || ' #' || coalesce(c.tool_number, 0)
+             FROM tool_entity e JOIN tool_cutting_data c ON c.id = e.tool_cutting_data_id WHERE e.machine_id = ?1 ORDER BY 1",
+        )
+        .unwrap();
+    st.query_map([machine], |r| r.get(0)).unwrap().map(Result::unwrap).collect()
+}
+
+#[test]
+fn a_machines_cutting_data_copies_to_another() {
+    let path = fixture("copy-cutting");
+    Connection::open(&path)
+        .unwrap()
+        .execute_batch(
+            "INSERT INTO machine (id, name) VALUES ('mach-2', 'Second Router');
+             INSERT INTO tool_cutting_data (id, rate_units, length_units, feed_rate, tool_number) VALUES ('cut-em-oak-2', 4, 1, 11, 9);
+             INSERT INTO tool_entity (id, material_id, machine_id, tool_geometry_id, tool_cutting_data_id)
+               VALUES ('ent-em-oak-2', 'mat-oak', 'mach-2', 'geo-em', 'cut-em-oak-2');",
+        )
+        .unwrap();
+    let first = machine_rows(&path, "mach-1");
+    let mut db = Vtdb::open(&path).unwrap();
+
+    // A dry run counts and writes nothing.
+    let r = db.copy_machine_cutting("Shop Router", "Second Router", &MaterialPick::All, None, false, true).unwrap();
+    assert_eq!((r.copied, r.replaced, r.skipped, r.tools), (2, 0, 1, 2));
+    // One material, in one folder.
+    let r = db.copy_machine_cutting("Shop Router", "mach-2", &MaterialPick::One("mdf".into()), Some("Library/End Mills"), false, false).unwrap();
+    assert_eq!(r.copied, 0, "the MDF row is a V-bit's, outside End Mills");
+    let r = db.copy_machine_cutting("Shop Router", "mach-2", &MaterialPick::Any, None, false, false).unwrap();
+    assert_eq!((r.copied, r.skipped), (1, 0));
+    assert!(r.backup.is_some());
+    let r = db.copy_machine_cutting("Shop Router", "mach-2", &MaterialPick::All, None, false, false).unwrap();
+    assert_eq!((r.copied, r.replaced, r.skipped), (1, 0, 2), "the V-bit's MDF row; Oak and any are kept");
+    drop(db);
+    let second = machine_rows(&path, "mach-2");
+    assert_eq!(second.len(), 3);
+    assert!(second.contains(&"geo-em/mat-oak feed 11.0 #9".to_string()), "the row it had is kept: {second:?}");
+    assert_eq!(machine_rows(&path, "mach-1"), first, "the source is untouched");
+    // Copies are new rows: changing one leaves the original alone.
+    assert_eq!(sql_one::<i64>(&path, "SELECT COUNT(DISTINCT tool_cutting_data_id) FROM tool_entity"), 6);
+
+    // Replace overwrites what the target had, keeping its row ids.
+    let mut db = Vtdb::open(&path).unwrap();
+    let r = db.copy_machine_cutting("Shop Router", "Second Router", &MaterialPick::All, None, true, false).unwrap();
+    assert_eq!((r.copied, r.replaced, r.skipped), (0, 3, 0));
+    drop(db);
+    assert_eq!(machine_rows(&path, "mach-2"), first);
+    assert_eq!(sql_one::<String>(&path, "SELECT tool_cutting_data_id FROM tool_entity WHERE id = 'ent-em-oak-2'"), "cut-em-oak-2");
+
+    let mut db = Vtdb::open(&path).unwrap();
+    assert!(db.copy_machine_cutting("Shop Router", "shop router", &MaterialPick::All, None, false, false).unwrap_err().contains("both the machine"));
+    assert!(db.copy_machine_cutting("Shop Router", "Lathe", &MaterialPick::All, None, false, false).unwrap_err().contains("no machine 'Lathe'"));
+    drop(db);
+    assert_tidy(&path);
+}
+
+#[test]
+fn cli_copy_cutting() {
+    let path = fixture("cli-copy-cutting");
+    Connection::open(&path).unwrap().execute("INSERT INTO machine (id, name) VALUES ('mach-2', 'Second Router')", []).unwrap();
+    let f = path.to_str().unwrap();
+    let run = |args: &[&str]| {
+        let mut all = vec!["vtdb", "copy-cutting", f];
+        all.extend_from_slice(args);
+        cli(&all)
+    };
+    let (ok, out, err) = run(&["--from", "Shop Router", "--to", "Second Router", "--dry-run"]);
+    assert!(
+        ok && out.contains("would copy 3 cutting rows from 'Shop Router' to 'Second Router' (2 tools)") && out.contains("nothing written"),
+        "{out}{err}"
+    );
+    assert!(machine_rows(&path, "mach-2").is_empty());
+    let (ok, out, _) = run(&["--from", "Shop Router", "--to", "Second Router", "--material", "oak"]);
+    assert!(ok && out.contains("copied 1 cutting row from"), "{out}");
+    let (ok, out, _) = run(&["--from", "Shop Router", "--to", "Second Router"]);
+    assert!(
+        ok && out.contains("copied 2 cutting rows") && out.contains("kept 1 cutting row 'Second Router' already had; overwrite them with --replace"),
+        "{out}"
+    );
+    let (ok, _, err) = run(&["--to", "Second Router"]);
+    assert!(!ok && err.contains("copy from which machine"), "{err}");
+    assert_eq!(machine_rows(&path, "mach-2"), machine_rows(&path, "mach-1"));
     assert_tidy(&path);
 }

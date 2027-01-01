@@ -83,6 +83,9 @@
 //!   POST   /api/vtdb/NAME/add-material {"name"}                              -> {"id"}
 //!   POST   /api/vtdb/NAME/remove-material {"id"}  (one no cutting row uses)
 //!   POST   /api/vtdb/NAME/remove-machine  {"id"}  (one no cutting row uses)
+//!   POST   /api/vtdb/NAME/copy-cutting {"from", "to": machine ids, "material"?: all|any|ID,
+//!                                       "folder"?: ID, "replace"?, "dry_run"?}
+//!                                      -> {"copied", "replaced", "skipped", "tools"}
 //!
 //! A request that changes a database may send `If-Match` with the ETag its page loaded; when
 //! the file has changed since (another tab, the CLI, SolidCraft Routing), it is refused with 409 and
@@ -1248,6 +1251,20 @@ fn vtdb_target(table: &str, id: String) -> Result<crate::vtdb::Target, String> {
 }
 
 #[derive(Deserialize)]
+struct VtdbCopyCutting {
+    from: String,
+    to: String,
+    /// "all" (or none), "any" (the machine-wide rows), or a material's id.
+    material: Option<String>,
+    /// A folder's id: only the tools in it, at any depth.
+    folder: Option<String>,
+    #[serde(default)]
+    replace: bool,
+    #[serde(default)]
+    dry_run: bool,
+}
+
+#[derive(Deserialize)]
 struct VtdbName {
     name: String,
 }
@@ -1437,6 +1454,18 @@ fn vtdb_route(dir: &Path, req: &Request, segs: &[&str], if_match: Option<&str>) 
                 "remove-machine" => {
                     let b: VtdbId = body(req)?;
                     (serde_json::json!({}), db.remove_machine(&b.id)?.1)
+                }
+                "copy-cutting" => {
+                    use crate::vtdb::MaterialPick;
+                    let b: VtdbCopyCutting = body(req)?;
+                    let material = match b.material.as_deref() {
+                        None | Some("all") => MaterialPick::All,
+                        Some("any") => MaterialPick::Any,
+                        Some(id) => MaterialPick::One(id.to_string()),
+                    };
+                    let r = db.copy_machine_cutting(&b.from, &b.to, &material, b.folder.as_deref(), b.replace, b.dry_run)?;
+                    let backup = r.backup.clone();
+                    (serde_json::to_value(&r).map_err(|e| e.to_string())?, backup)
                 }
                 _ => return Err(ApiError("404 Not Found", "no such endpoint".into())),
             };

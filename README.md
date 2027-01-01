@@ -280,6 +280,7 @@ camcarve-vault vtdb move-folder MyTools.vtdb "MyTools/Surfacing" --before "MyToo
 camcarve-vault vtdb machines MyTools.vtdb                  # each with how many cutting rows use it
 camcarve-vault vtdb machine  MyTools.vtdb "Shop Router"    # every column of one machine
 camcarve-vault vtdb set-machine MyTools.vtdb "Shop Router" name="Big Router" max_width=48
+camcarve-vault vtdb copy-cutting MyTools.vtdb --from "Shop Router" --to "Big Router" --dry-run
 camcarve-vault vtdb materials MyTools.vtdb
 camcarve-vault vtdb add-material MyTools.vtdb "Baltic Birch"
 camcarve-vault vtdb rename-material MyTools.vtdb "Baltic Birch" "Birch Ply"
@@ -299,7 +300,12 @@ Materials can be added, renamed and removed; machines renamed, their details cha
 controller, size), and removed. A machine or material that cutting rows use can't be removed, and
 two can't share a name, ignoring case. Machines aren't added here: Aspire keeps the rest of a
 machine's setup (its post processor, for one) outside the tool database, so a new machine comes
-from Aspire. `tool_type`, `units` and
+from Aspire.
+
+`copy-cutting` copies one machine's cutting data to another: for each tool, the rows the target
+machine lacks are made as copies (tool numbers included), and the rows it has are kept, or
+overwritten with `--replace`. `--material` limits it to one material (`any`: the machine-wide rows),
+and `--folder` to the tools in a folder. `--dry-run` says what it would do and writes nothing. `tool_type`, `units` and
 `rate_units` take words as well as Vectric's codes (`end mill`, `v bit`, `in`, `mm/min`, …).
 Names that are Vectric templates (`{Tool Type} ({Diameter|F}{Units Short})`) are shown filled in,
 as Vectric shows them (`Ball Nose (1/8")`); the template itself is kept.
@@ -348,7 +354,8 @@ folder's `.vtdb` files, each as Vectric's own tree of folders and tools beside a
   bottom half after; on a folder, the edges drop beside it and the middle into it. **↑** / **↓**
   move the selected tool or folder one place in its folder, and **Move…** to any folder.
 - **Machines & materials** lists the machines, with their details to edit, and the materials, to
-  add, rename or remove, each with how many cutting rows use it.
+  add, rename or remove, each with how many cutting rows use it. **Copy cutting data to…** on a
+  machine copies its rows to another machine, saying first how many it will make.
 - **＋ Tool** and **＋ Folder** add to the selected folder (or the selected tool's); a tool has
   **Copy…** and **Remove…**, a folder can be renamed, and removed when empty. **Add cutting
   data…** starts a row empty in the tool's units or as a copy of any of its rows.

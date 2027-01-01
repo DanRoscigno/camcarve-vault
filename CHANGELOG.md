@@ -23,6 +23,9 @@ release workflow refuses a tag `vX.Y.Z` without a `## X.Y.Z` section.
 - Machines and materials: `camcarve-vault vtdb machines | machine | set-machine | remove-machine |
   materials | add-material | rename-material | remove-material`, and a **Machines & materials** view
   on the Vectric page. Names are unique ignoring case; one that cutting rows use can't be removed.
+- `camcarve-vault vtdb copy-cutting --from MACHINE --to MACHINE` (with `--material`, `--folder`,
+  `--replace`, `--dry-run`), and **Copy cutting data to…** on the page: one machine's cutting data
+  copied to another, the rows it lacks made, the rows it has kept unless replaced.
 - Editing Aspire's or VCarve's own tool database in place, over a Parallels shared folder: `.vtdb`
   files are opened with SQLite's exclusive locking (no shared `-shm` file, which made the file
   impossible to open there), a database Vectric has open (a `-shm` file beside it) is refused with
