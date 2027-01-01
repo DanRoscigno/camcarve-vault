@@ -5,7 +5,7 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
-use camcarve_vault::vtdb::{Cell, Target, Vtdb};
+use camcarve_vault::vtdb::{Cell, Dest, Target, Vtdb};
 use rusqlite::Connection;
 
 const SCHEMA: &str = include_str!("data/vectric-v12.sql");
@@ -436,5 +436,98 @@ fn batch_saves_folders_by_parent_and_fingerprints() {
     assert!(db.add_folder_in(Some("t-em"), "x").unwrap_err().contains("no folder with id"));
     assert!(db.add_folder_in(None, "a/b").unwrap_err().contains("without \"/\""));
     drop(db);
+    assert_tidy(&path);
+}
+
+/// Each folder's contents by name, in order, as `tree` shows them.
+fn names_in(db: &Vtdb, folder: &str) -> Vec<String> {
+    let id = db.find_folder(folder).unwrap();
+    let tree = db.tree().unwrap();
+    let tools = db.tools().unwrap();
+    let mut kids: Vec<_> = tree.iter().filter(|n| n.parent == id).collect();
+    kids.sort_by_key(|n| n.order);
+    kids.iter()
+        .map(|n| match &n.geometry {
+            Some(g) => tools.iter().find(|t| &t.geometry == g).unwrap().name.clone(),
+            None => format!("{}/", n.name),
+        })
+        .collect()
+}
+
+#[test]
+fn tools_and_folders_move() {
+    let path = fixture("move");
+    let mut db = Vtdb::open(&path).unwrap();
+    assert_eq!(names_in(&db, "Library"), ["End Mills/", "Carving/", "Ogee 3/4\""]);
+    assert_eq!(names_in(&db, "Library/Carving"), ["V-Bits/", "My tapered"]);
+
+    // Up and down within a folder.
+    db.move_tool("geo-form", &Dest::At(Some("t-root".into()), 0)).unwrap();
+    assert_eq!(names_in(&db, "Library"), ["Ogee 3/4\"", "End Mills/", "Carving/"]);
+    db.move_tool("geo-form", &Dest::After("t-mills".into())).unwrap();
+    assert_eq!(names_in(&db, "Library"), ["End Mills/", "Ogee 3/4\"", "Carving/"]);
+    db.move_tool("geo-form", &Dest::At(Some("t-root".into()), 99)).unwrap();
+    assert_eq!(names_in(&db, "Library"), ["End Mills/", "Carving/", "Ogee 3/4\""]);
+
+    // Into another folder, before an entry there; the old folder closes up.
+    db.move_tool("geo-em", &Dest::Before("t-tbn".into())).unwrap();
+    assert_eq!(names_in(&db, "Library/Carving"), ["V-Bits/", "End Mill (1/4\")", "My tapered"]);
+    assert!(names_in(&db, "Library/End Mills").is_empty());
+    // To the end of a folder, and to the top of the tree.
+    db.move_tool("geo-em", &Dest::End(Some("t-mills".into()))).unwrap();
+    assert_eq!(names_in(&db, "Library/End Mills"), ["End Mill (1/4\")"]);
+    db.move_tool("geo-vb", &Dest::End(None)).unwrap();
+    assert_eq!(db.find("geo-vb").unwrap().path, Vec::<String>::new());
+
+    // A folder moves with what is in it.
+    db.move_folder("Library/Carving", &Dest::At(Some("t-mills".into()), 0)).unwrap();
+    assert_eq!(names_in(&db, "Library/End Mills"), ["Carving/", "End Mill (1/4\")"]);
+    assert_eq!(db.find("t-tbn").unwrap().path, ["Library", "End Mills", "Carving"]);
+
+    // Refused: into itself or below itself, into a tool, next to itself, the top.
+    assert!(db.move_folder("Library/End Mills", &Dest::End(Some("t-vbits".into()))).unwrap_err().contains("into itself"));
+    assert!(db.move_folder("Library", &Dest::End(Some("t-root".into()))).unwrap_err().contains("into itself"));
+    assert!(db.move_tool("geo-form", &Dest::End(Some("t-em".into()))).unwrap_err().contains("can't hold other entries"));
+    assert!(db.move_tool("geo-form", &Dest::Before("t-form".into())).unwrap_err().contains("next to itself"));
+    assert!(db.move_folder("/", &Dest::End(None)).unwrap_err().contains("can't be moved"));
+
+    // A tool in no folder gets a place in the tree.
+    db.move_tool("geo-loose", &Dest::After("t-em".into())).unwrap();
+    let loose = db.find("geo-loose").unwrap();
+    assert!(loose.entry.is_some());
+    assert_eq!(names_in(&db, "Library/End Mills"), ["Carving/", "End Mill (1/4\")", "{Tool Type} ({Diameter|F}{Units Short})"]);
+    drop(db);
+    assert_tidy(&path);
+}
+
+#[test]
+fn cli_move() {
+    let path = fixture("cli-move");
+    let f = path.to_str().unwrap();
+    let run = |args: &[&str]| {
+        let mut all = vec!["vtdb"];
+        all.extend_from_slice(args);
+        cli(&all)
+    };
+    let (ok, out, err) = run(&["move", f, "geo-em", "--folder", "Library/Carving", "--position", "1"]);
+    assert!(ok && out.contains("moved 'End Mill (1/4\")' to Library / Carving"), "{out}{err}");
+    let (ok, out, err) = run(&["move-folder", f, "Library/Carving/V-Bits", "--after", "Library/End Mills"]);
+    assert!(ok && out.contains("moved 'V-Bits' to Library"), "{out}{err}");
+    let (ok, out, err) = run(&["move", f, "my tapered", "--before", "geo-form"]);
+    assert!(ok && out.contains("to Library"), "{out}{err}");
+    let db = Vtdb::open(&path).unwrap();
+    assert_eq!(names_in(&db, "Library"), ["End Mills/", "V-Bits/", "Carving/", "My tapered", "Ogee 3/4\""]);
+    assert_eq!(names_in(&db, "Library/Carving"), ["End Mill (1/4\")"]);
+    drop(db);
+    for (args, why) in [
+        (vec!["move", f, "geo-em"], "say where"),
+        (vec!["move", f, "geo-em", "--position", "2"], "--position goes with --folder"),
+        (vec!["move", f, "geo-em", "--folder", "Library", "--position", "0"], "1 is the first"),
+        (vec!["move", f, "geo-em", "--before", "nothing-like-it"], "no tool or folder"),
+        (vec!["move-folder", f, "Library", "--folder", "Library/Carving"], "into itself"),
+    ] {
+        let (ok, _, err) = run(&args);
+        assert!(!ok && err.contains(why), "{args:?}: {err}");
+    }
     assert_tidy(&path);
 }

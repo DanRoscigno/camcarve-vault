@@ -9,7 +9,7 @@ use camcarve_vault::db::{Cutting, Library, ToolKind, Units, DEFAULT_FILE, OLD_DE
 use camcarve_vault::links;
 use camcarve_vault::machines::{Dialect, Machine, Machines, ProgramUnits, SpindleStart, ToolChange, MACHINES_FILE};
 use camcarve_vault::ops::{self, ToolSpec};
-use camcarve_vault::vtdb::{Line, Target, Vtdb};
+use camcarve_vault::vtdb::{Dest, Line, Target, Vtdb};
 
 const USAGE: &str = "\
 CAMCarve Vault — manage SolidCraft Routing's tool libraries, machines and materials
@@ -53,8 +53,14 @@ Vectric tool databases (Aspire, VCarve 11 and 12), edited in place — close Asp
                                                          copy a tool with its cutting data (default:
                                                          just after it, same name)
   camcarve-vault vtdb remove FILE.vtdb TOOL              remove a tool and its cutting data
+  camcarve-vault vtdb move FILE.vtdb TOOL (--folder PATH [--position N] | --before KEY | --after KEY)
+                                                         move a tool: into a folder (at its end, or
+                                                         at place N, 1 the first), or next to a tool
+                                                         or folder (KEY: a tool, or a folder's path)
   camcarve-vault vtdb add-folder FILE.vtdb PATH          add a folder, and any above it that are missing
   camcarve-vault vtdb remove-folder FILE.vtdb PATH       remove an empty folder
+  camcarve-vault vtdb move-folder FILE.vtdb PATH (--folder PATH [--position N] | --before KEY | --after KEY)
+                                                         move a folder, with everything in it
   camcarve-vault vtdb add-cutting FILE.vtdb TOOL --material M|any [--machine M]
                            [--copy-from M|any] [COLUMN=VALUE...]
                                                          give a tool cutting data for a material
@@ -1475,6 +1481,7 @@ fn vtdb_flags(sub: &str) -> Option<Flags> {
         "add-folder" | "remove-folder" => f(&[], &[], 2),
         "add-cutting" => f(&["material", "machine", "copy-from"], &[], 64),
         "remove-cutting" => f(&["material", "machine"], &[], 2),
+        "move" | "move-folder" => f(&["folder", "position", "before", "after"], &[], 2),
         _ => None,
     }
 }
@@ -1490,7 +1497,7 @@ fn run_vtdb(args: &[String]) -> Result<ExitCode, String> {
     }
     let Some(spec) = vtdb_flags(sub) else {
         eprint!(
-            "camcarve-vault: 'vtdb {sub}' is not a command; try tree, show, set, add, copy, remove, add-folder, remove-folder, add-cutting or remove-cutting\n\n{USAGE}"
+            "camcarve-vault: 'vtdb {sub}' is not a command; try tree, show, set, add, copy, remove, move, add-folder, remove-folder, move-folder, add-cutting or remove-cutting\n\n{USAGE}"
         );
         return Ok(ExitCode::from(2));
     };
@@ -1537,6 +1544,7 @@ fn run_vtdb(args: &[String]) -> Result<ExitCode, String> {
             println!("removed the folder '{path}'");
             Ok(ExitCode::SUCCESS)
         }
+        "move" | "move-folder" => cmd_vtdb_move(&mut db, &cli, sub == "move-folder"),
         "add-cutting" => cmd_vtdb_add_cutting(&mut db, &cli),
         _ => cmd_vtdb_remove_cutting(&mut db, &cli),
     }
@@ -1711,6 +1719,67 @@ fn cmd_vtdb_copy(db: &mut Vtdb, cli: &Cli) -> Result<ExitCode, String> {
     let copy = db.find(&added.geometry)?;
     let at = if copy.path.is_empty() { "the top".to_string() } else { copy.path.join(" / ") };
     println!("copied '{}' to '{}' [{}] in {at}, with its cutting data", original.name, copy.name, &added.geometry[..8]);
+    Ok(ExitCode::SUCCESS)
+}
+
+/// A tree entry named by a tool (id or name) or a folder (path or id).
+fn entry_of(db: &Vtdb, key: &str) -> Result<String, String> {
+    if let Ok(t) = db.find(key) {
+        return t.entry.ok_or_else(|| format!("'{}' is in no folder; move it into one first", t.name));
+    }
+    match db.find_folder(key) {
+        Ok(Some(id)) => Ok(id),
+        Ok(None) => Err("the top of the tree is no entry; use --folder / to move to it".into()),
+        Err(_) => Err(format!("no tool or folder '{key}'")),
+    }
+}
+
+fn cmd_vtdb_move(db: &mut Vtdb, cli: &Cli, folder: bool) -> Result<ExitCode, String> {
+    let what = if folder { "which folder? give its path" } else { "which tool? give its id or name" };
+    let key = cli.positionals.get(1).ok_or(what)?;
+    if cli.has("position") && !cli.has("folder") {
+        return Err("--position goes with --folder: give the folder the place is in".into());
+    }
+    let given = ["folder", "before", "after"].iter().filter(|f| cli.has(f)).count();
+    if given != 1 {
+        return Err("say where: --folder PATH (with --position N, 1 the first), --before KEY or --after KEY".into());
+    }
+    let dest = if let Some(f) = cli.get("folder") {
+        let parent = db.find_folder(f)?;
+        match cli.get("position") {
+            None => Dest::End(parent),
+            Some(n) => {
+                let n: i64 = n.trim().parse().ok().filter(|n| *n >= 1).ok_or_else(|| format!("--position '{n}' isn't a place: 1 is the first"))?;
+                Dest::At(parent, n - 1)
+            }
+        }
+    } else if let Some(b) = cli.get("before") {
+        Dest::Before(entry_of(db, b)?)
+    } else {
+        Dest::After(entry_of(db, cli.get("after").unwrap_or_default())?)
+    };
+    // Moved by id, so it can be found again once its path has changed.
+    let (name, path, backup) = if folder {
+        let id = db.find_folder(key)?.ok_or("the top of the tree can't be moved")?;
+        let backup = db.move_folder(&id, &dest)?;
+        let (name, path) = db
+            .outline()?
+            .into_iter()
+            .find_map(|l| match l {
+                Line::Folder { id: i, name, path } if i == id => Some((name, path)),
+                _ => None,
+            })
+            .unwrap_or_default();
+        (name, path, backup)
+    } else {
+        let geometry = db.find(key)?.geometry;
+        let backup = db.move_tool(&geometry, &dest)?;
+        let t = db.find(&geometry)?;
+        (t.name, t.path, backup)
+    };
+    report_backup(&backup);
+    let at = if path.is_empty() { "the top".to_string() } else { path.join(" / ") };
+    println!("moved '{name}' to {at}");
     Ok(ExitCode::SUCCESS)
 }
 
