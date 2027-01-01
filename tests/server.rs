@@ -1430,6 +1430,20 @@ fn vectric_page_and_api() {
     let (status, reply) = req_with(port, "POST", "/api/vtdb/Tools.vtdb/remove-cutting", "", r#"{"entity":"nope"}"#);
     assert!(status == 400 && reply["error"].as_str().unwrap().contains("no cutting data 'nope'"), "{reply}");
 
+    // Moving: a tool to the start of a folder, a folder after a tool, refusals.
+    let mv = r#"{"kind":"tool","id":"geo-form","parent":"t-carve","position":0}"#;
+    assert_eq!(req_with(port, "POST", "/api/vtdb/Tools.vtdb/move", "", mv).0, 200);
+    let mv = r#"{"kind":"folder","id":"t-vbits","after":"t-form"}"#;
+    assert_eq!(req_with(port, "POST", "/api/vtdb/Tools.vtdb/move", "", mv).0, 200);
+    let outline = get_json(port, "/api/vtdb/Tools.vtdb")["outline"].clone();
+    let order: Vec<String> = outline.as_array().unwrap().iter().map(|l| l["name"].as_str().unwrap_or_default().to_string()).collect();
+    assert_eq!(order[..4], ["Library", "End Mills", "End Mill (1/4\")", "Carving"]);
+    assert_eq!(order[4], "Ogee 3/4\"", "{order:?}");
+    let (status, reply) = req_with(port, "POST", "/api/vtdb/Tools.vtdb/move", "", r#"{"kind":"folder","id":"t-root","parent":"t-carve"}"#);
+    assert!(status == 400 && reply["error"].as_str().unwrap().contains("into itself"), "{reply}");
+    let (status, _) = req_with(port, "POST", "/api/vtdb/Tools.vtdb/move", "", r#"{"kind":"tool","id":"geo-em","before":"t-vb","after":"t-vb"}"#);
+    assert_eq!(status, 400);
+
     // No paths out of the folder, no other sites, no missing files.
     assert_eq!(req(port, "GET", "/api/vtdb/..%2Fsecret", None).0, 400);
     assert_eq!(req(port, "GET", "/api/vtdb/missing.vtdb", None).0, 404);

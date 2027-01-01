@@ -55,6 +55,10 @@ input[readonly] { color: var(--dim); }
 .node.folder .nm { font-weight: 600; }
 .node .ty { color: var(--dim); font-size: 11px; margin-left: auto; padding-left: 8px; flex-shrink: 0; }
 .node.loose .nm { font-style: italic; }
+.node.drop-before { box-shadow: inset 0 2px 0 var(--accent); }
+.node.drop-after { box-shadow: inset 0 -2px 0 var(--accent); }
+.node.drop-into { background: var(--panel2); outline: 1px dashed var(--accent); outline-offset: -1px; }
+.node.dragging { opacity: .45; }
 .sidefoot { border-top: 1px solid var(--line); padding: 10px 12px; display: flex; gap: 6px; }
 
 #main { overflow-y: auto; min-width: 0; }
@@ -312,13 +316,13 @@ function renderTree() {
         const inner = out.splice(mark);
         if (q && inner.length === 0) continue;
         const s = sel?.kind === "folder" && sel.id === c.id;
-        out.push(`<button class="node folder${s ? " sel" : ""}" role="treeitem" aria-expanded="${isOpen}" data-folder="${esc(c.id)}" style="padding-left:${10 + depth * 16}px">` +
+        out.push(`<button class="node folder${s ? " sel" : ""}" role="treeitem" aria-expanded="${isOpen}" draggable="true" data-entry="${esc(c.id)}" data-folder="${esc(c.id)}" style="padding-left:${10 + depth * 16}px">` +
           `<span class="tw" data-toggle="${esc(c.id)}">${isOpen ? "▾" : "▸"}</span><span class="nm">${esc(c.name || "(unnamed)")}</span></button>`);
         out.push(...inner);
       } else {
         if (q && !c.name.toLowerCase().includes(q)) continue;
         const s = sel?.kind === "tool" && sel.id === c.geometry;
-        out.push(`<button class="node tool${s ? " sel" : ""}${c.entry ? "" : " loose"}" role="treeitem" data-tool="${esc(c.geometry)}" title="${esc(c.name)}" style="padding-left:${30 + depth * 16}px">` +
+        out.push(`<button class="node tool${s ? " sel" : ""}${c.entry ? "" : " loose"}" role="treeitem" draggable="true"${c.entry ? ` data-entry="${esc(c.entry)}"` : ""} data-tool="${esc(c.geometry)}" title="${esc(c.name)}" style="padding-left:${30 + depth * 16}px">` +
           `<span class="nm">${esc(c.name || "(unnamed)")}</span><span class="ty">${esc(typeName(c.tool_type))}</span></button>`);
       }
     }
@@ -342,6 +346,100 @@ $("#tree").onclick = async (e) => {
   if (b.dataset.folder) { sel = { kind: "folder", id: b.dataset.folder }; tool = null; renderAll(); }
   else { sel = { kind: "tool", id: b.dataset.tool }; await loadTool(sel.id); }
 };
+
+// --------------------------------------------------------------- moving ----
+/// Move a tool (kind "tool", id its geometry id) or a folder (its entry id) to `dest`: {parent,
+/// position} or {before} or {after}, as the API takes it. Keeps it selected.
+async function moveTo(kind, id, dest, what) {
+  if (!leaveOk()) return;
+  try {
+    await change("move", { kind, id, ...dest }, `Moved "${what}"`);
+    if (dest.parent) { open.add(dest.parent); saveOpen(); }
+    await refresh({ kind, id });
+  } catch { /* reported */ }
+}
+
+/// Where an entry sits: its folder's id (null: the top) and its place among the folder's entries.
+function placeOf(kind, id) {
+  let found = null;
+  const walk = (n) => (n.children || []).forEach((c, i) => {
+    if ((kind === "tool" && c.kind === "tool" && c.geometry === id) || (kind === "folder" && c.kind === "folder" && c.id === id)) found = { parent: n.id, index: i, count: n.children.length };
+    if (c.kind === "folder") walk(c);
+  });
+  walk(treeOf());
+  return found;
+}
+
+/// One place up or down in its folder.
+async function nudge(kind, id, by, what) {
+  const p = placeOf(kind, id);
+  if (!p) return;
+  const to = p.index + by;
+  if (to < 0 || to >= p.count) return;
+  await moveTo(kind, id, { parent: p.parent, position: to }, what);
+}
+
+/// Dragging in the tree: on a tool, the top half drops before it and the bottom half after; on
+/// a folder, the top and bottom quarters drop beside it and the middle into it.
+let dragged = null; // {kind, id, name}
+function dropZone(node, e) {
+  const r = node.getBoundingClientRect();
+  const y = (e.clientY - r.top) / r.height;
+  if (node.dataset.folder) return y < 0.25 ? "before" : y > 0.75 ? "after" : "into";
+  return y < 0.5 ? "before" : "after";
+}
+const clearDrop = () => document.querySelectorAll(".drop-before, .drop-after, .drop-into").forEach((n) => n.classList.remove("drop-before", "drop-after", "drop-into"));
+$("#tree").addEventListener("dragstart", (e) => {
+  const n = e.target.closest(".node");
+  if (!n) return;
+  dragged = n.dataset.folder ? { kind: "folder", id: n.dataset.folder } : { kind: "tool", id: n.dataset.tool };
+  dragged.name = n.querySelector(".nm").textContent;
+  e.dataTransfer.effectAllowed = "move";
+  e.dataTransfer.setData("text/plain", dragged.name);
+  n.classList.add("dragging");
+});
+$("#tree").addEventListener("dragend", (e) => { e.target.closest?.(".node")?.classList.remove("dragging"); clearDrop(); dragged = null; });
+$("#tree").addEventListener("dragover", (e) => {
+  const n = e.target.closest(".node");
+  // A tool in no folder has no place to drop next to.
+  if (!dragged || !n || !n.dataset.entry) return;
+  e.preventDefault();
+  clearDrop();
+  n.classList.add(`drop-${dropZone(n, e)}`);
+});
+$("#tree").addEventListener("dragleave", (e) => { if (!$("#tree").contains(e.relatedTarget)) clearDrop(); });
+$("#tree").addEventListener("drop", async (e) => {
+  const n = e.target.closest(".node");
+  clearDrop();
+  if (!dragged || !n || !n.dataset.entry) return;
+  e.preventDefault();
+  const zone = dropZone(n, e);
+  const d = dragged;
+  dragged = null;
+  if ((d.kind === "folder" && n.dataset.folder === d.id) || (d.kind === "tool" && n.dataset.tool === d.id)) return;
+  const dest = zone === "into" ? { parent: n.dataset.folder } : { [zone]: n.dataset.entry };
+  await moveTo(d.kind, d.id, dest, d.name);
+});
+
+/// The Move… dialog: any folder (or the top), at its start or end.
+async function moveDialog(kind, id, what) {
+  const inside = (fid) => { // a folder can't go into itself or below it
+    if (kind !== "folder") return false;
+    for (let l = db.outline.find((x) => x.kind === "folder" && x.id === fid); l;) {
+      if (l.id === id) return true;
+      const p = placeOf("folder", l.id)?.parent;
+      l = p ? db.outline.find((x) => x.kind === "folder" && x.id === p) : null;
+    }
+    return false;
+  };
+  const folders = [["", "The top of the tree"], ...db.outline.filter((l) => l.kind === "folder" && !inside(l.id)).map((l) => [l.id, [...l.path, l.name].join(" / ")])];
+  const here = placeOf(kind, id)?.parent || "";
+  const v = await ask(`Move "${what}"`, `
+    <label>To the folder<select name="parent">${opts(folders, here)}</select></label>
+    <label>Where in it<select name="where">${opts([["end", "At the end"], ["start", "At the start"]], "end")}</select></label>`, "Move");
+  if (!v) return;
+  await moveTo(kind, id, { parent: v.parent || null, ...(v.where === "start" ? { position: 0 } : {}) }, what);
+}
 
 // --------------------------------------------------------------- editor ----
 const dirty = () => Object.keys(edits.geometry).length + Object.keys(edits.entry).length +
@@ -470,6 +568,9 @@ function renderFolder() {
     <div class="edhead">
       <input class="titleinput" id="folderName" value="${esc(l.name)}" aria-label="Folder name">
       <div class="edactions">
+        <button id="btnUp" title="Up one place in its folder" aria-label="Move up">↑</button>
+        <button id="btnDown" title="Down one place in its folder" aria-label="Move down">↓</button>
+        <button id="btnMove">Move…</button>
         <button id="btnRenameFolder" disabled>Rename</button>
         <button id="btnRemoveFolder" class="danger" ${count ? `disabled title="Only an empty folder can be removed"` : ""}>Remove folder</button>
       </div>
@@ -478,6 +579,12 @@ function renderFolder() {
     <div class="edbody"><section class="wide"><h3>In this folder</h3>
       <p class="none">${count ? `${count} ${count === 1 ? "entry" : "entries"}.` : "Empty."} Add a tool or a folder here with the buttons below the tree, while this folder is selected.</p>
     </section></div>`;
+  const fp = placeOf("folder", sel.id);
+  $("#btnUp").disabled = !fp || fp.index === 0;
+  $("#btnDown").disabled = !fp || fp.index >= fp.count - 1;
+  $("#btnUp").onclick = () => nudge("folder", sel.id, -1, l.name);
+  $("#btnDown").onclick = () => nudge("folder", sel.id, 1, l.name);
+  $("#btnMove").onclick = () => moveDialog("folder", sel.id, l.name);
   const inp = $("#folderName");
   inp.oninput = () => { $("#btnRenameFolder").disabled = !inp.value.trim() || inp.value.trim() === l.name; };
   $("#btnRenameFolder").onclick = async () => {
@@ -508,6 +615,9 @@ function renderTool() {
         <span id="state"></span>
         <button id="btnRevert">Revert</button>
         <button id="btnSave" class="primary">Save</button>
+        <button id="btnUp" title="Up one place in its folder" aria-label="Move up">↑</button>
+        <button id="btnDown" title="Down one place in its folder" aria-label="Move down">↓</button>
+        <button id="btnMove">Move…</button>
         <button id="btnCopy">Copy…</button>
         <button id="btnRemove" class="danger">Remove…</button>
       </div>
@@ -546,6 +656,10 @@ function renderTool() {
         </details>
       </section>
     </div>`;
+  const tp = placeOf("tool", tool.tool.geometry);
+  // A tool in no folder has no place among others until it is moved into one.
+  $("#btnUp").disabled = !tp || !tool.tool.entry || tp.index === 0;
+  $("#btnDown").disabled = !tp || !tool.tool.entry || tp.index >= tp.count - 1;
   updateState();
 }
 
@@ -659,6 +773,9 @@ $("#view").addEventListener("click", async (e) => {
   if (id === "btnRevert") { edits = { geometry: {}, entry: {}, cutting: {} }; renderTool(); }
   else if (id === "btnSave") await save();
   else if (id === "btnCopy") await copyTool();
+  else if (id === "btnUp" && sel?.kind === "tool") await nudge("tool", tool.tool.geometry, -1, tool.tool.name);
+  else if (id === "btnDown" && sel?.kind === "tool") await nudge("tool", tool.tool.geometry, 1, tool.tool.name);
+  else if (id === "btnMove" && sel?.kind === "tool") await moveDialog("tool", tool.tool.geometry, tool.tool.name);
   else if (id === "btnRemove") await removeTool();
   else if (id === "btnAddCut") await addCutting();
   else if (id === "btnRemoveCut") await removeCutting();

@@ -20,6 +20,9 @@ release workflow refuses a tag `vX.Y.Z` without a `## X.Y.Z` section.
   single transaction; tools, folders and cutting rows can be added, copied, renamed and removed;
   a page whose copy is out of date is refused rather than overwriting. API under `/api/vtdb`.
 - `camcarve-vault-ui --no-browser` starts the server without opening a browser tab.
+- Moving tools and folders: `camcarve-vault vtdb move | move-folder` (into a folder, at a position,
+  or before/after an entry), and on the Vectric page by drag and drop, ↑ / ↓ and Move…. Folder order
+  stays without gaps; a folder can't be moved inside itself; a tool in no folder is given a place.
 
 ## 0.4.1
 
