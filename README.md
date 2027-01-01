@@ -294,8 +294,8 @@ must already be in the database. `tool_type`, `units` and
 folder's `.vtdb` files, each as Vectric's own tree of folders and tools beside an editor.
 
 - A tool shows the fields Vectric's own form shows for its type (a V-bit's angle and flat
-  diameter; a tapered ball nose's side angle, which is half the included angle Vectric stores, and
-  tip radius; …), in its units, and its cutting data one row at a
+  diameter; an engraving tool's or tapered ball nose's side angle, which is half the included angle
+  Vectric stores, as Aspire shows it; …), in its units, and its cutting data one row at a
   time: a material's, or the machine-wide row with the tool number. The stepover and clearance
   stepover can be typed as a percentage of the diameter, and the chip load is worked out as Aspire does. **All fields**
   shows every column Vectric keeps, as stored.
