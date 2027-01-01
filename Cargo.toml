@@ -11,6 +11,7 @@ getrandom = "0.3"
 rusqlite = { version = "0.44.0", features = ["bundled"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = { version = "1", features = ["float_roundtrip"] }
+toml = { version = "1.2.3", default-features = false, features = ["std", "parse", "serde"] }
 
 [target.'cfg(unix)'.dependencies]
 # To end quietly when output is piped into a program that stops reading (`| head`).

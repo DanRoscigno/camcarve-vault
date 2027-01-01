@@ -276,6 +276,10 @@ impl Target {
     }
 }
 
+#[path = "vtdb_text.rs"]
+mod text;
+pub use text::{import, ExportReport, ImportReport};
+
 /// Which materials' rows `copy_machine_cutting` copies.
 #[derive(Debug, Clone, PartialEq)]
 pub enum MaterialPick {

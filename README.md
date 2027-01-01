@@ -338,6 +338,35 @@ the database from its first read until it closes it. The daily backup lands besi
 `tools.vtdb.YYYY-MM-DD.bak`, in WAL mode as Vectric keeps the database, so restoring it is a rename
 (with the Tool Database window closed); as well as Aspire's own backups in `...\V<version>\Backups\ToolDatabase`.
 
+### Keeping a tool database in git
+
+A `.vtdb` is a binary file, so a pull request can only say that it changed. `vtdb export` writes
+it as text instead, in a folder to keep in a git repository:
+
+```sh
+camcarve-vault vtdb export "$T" ~/tool-db            # database.toml, and tools/<folders>/<tool>.toml
+camcarve-vault vtdb import ~/tool-db Restored.vtdb   # the same database again, as a new file
+```
+
+- `tools/` has one file per tool, in folders named like the tool tree (a `/` in a name becomes
+  `-`, and `"` becomes `″`). It has the tool's place in the tree, its geometry, its cutting data
+  per machine and material (`[cutting."Shop Router".Hardwood]`), and its drill bank. Codes carry
+  a comment (`tool_type = 1  # end mill`, `rate_units = 4  # in/min`).
+- `database.toml` has everything else: the schema, machines, materials, folders, Vectric's other
+  tables, and any row no tool uses.
+- Nothing is lost: every row and column, ids included, comes back with `import`. A key that
+  isn't there is NULL. Checked on Aspire 12.5's and VCarve Desktop 12.5's databases: the rebuilt
+  database has the same rows, schema and settings, in WAL mode.
+- The files are written in a fixed order, so exporting an unchanged database changes no file,
+  and a change shows as the lines it changed: a new feed rate is one line, with its section's
+  header just above it. Moving a tool renames its file. A removed tool's file is deleted; other
+  files in the folder (a README, `.git`) are left alone.
+- `export` writes only into an empty folder or an earlier export. `import` writes only a new
+  file: put it in place of Aspire's with the Tool Database window closed.
+
+A round of changes, then: edit in Aspire or with the Vault, `vtdb export` into the repository,
+commit, and open a pull request.
+
 ### In the browser
 
 `camcarve-vault-ui FOLDER` also serves **Vectric** (the rail's last button, or `/vectric`): the
