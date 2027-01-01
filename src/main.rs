@@ -9,7 +9,7 @@ use camcarve_vault::db::{Cutting, Library, ToolKind, Units, DEFAULT_FILE, OLD_DE
 use camcarve_vault::links;
 use camcarve_vault::machines::{Dialect, Machine, Machines, ProgramUnits, SpindleStart, ToolChange, MACHINES_FILE};
 use camcarve_vault::ops::{self, ToolSpec};
-use camcarve_vault::vtdb::{Target, Vtdb};
+use camcarve_vault::vtdb::{Line, Target, Vtdb};
 
 const USAGE: &str = "\
 CAMCarve Vault — manage SolidCraft Routing's tool libraries, machines and materials
@@ -45,10 +45,27 @@ Vectric tool databases (Aspire, VCarve 11 and 12), edited in place — close Asp
                                                          with --material (a name, or \"any\" for the
                                                          machine-wide row) of its cutting data;
                                                          an empty VALUE clears a column. Lengths and
-                                                         feeds are in the row's own units, as shown.
-                                                         The first change of the day backs the file
-                                                         up to FILE.vtdb.YYYY-MM-DD.bak
-  a TOOL is its id, its tree entry's id, the start of either, or its name (any case).
+                                                         feeds are in the row's own units, as shown
+  camcarve-vault vtdb add  FILE.vtdb --folder PATH name_format=NAME tool_type=TYPE units=in|mm
+                           [COLUMN=VALUE...]             add a tool (TYPE: end mill, ball nose,
+                                                         v bit, ...); PATH \"/\" is the top
+  camcarve-vault vtdb copy FILE.vtdb TOOL [--folder PATH] [--name NAME]
+                                                         copy a tool with its cutting data (default:
+                                                         just after it, same name)
+  camcarve-vault vtdb remove FILE.vtdb TOOL              remove a tool and its cutting data
+  camcarve-vault vtdb add-folder FILE.vtdb PATH          add a folder, and any above it that are missing
+  camcarve-vault vtdb remove-folder FILE.vtdb PATH       remove an empty folder
+  camcarve-vault vtdb add-cutting FILE.vtdb TOOL --material M|any [--machine M]
+                           [--copy-from M|any] [COLUMN=VALUE...]
+                                                         give a tool cutting data for a material
+                                                         (or any) on a machine (default: the only
+                                                         one), copied from another of its rows or
+                                                         empty in the tool's units
+  camcarve-vault vtdb remove-cutting FILE.vtdb TOOL --material M|any [--machine M]
+                                                         remove one row of a tool's cutting data
+  a TOOL is its id, its tree entry's id, the start of either, or its name (any case); a PATH is
+  the folder names from the top with \"/\" between them. The first change of the day backs the
+  file up to FILE.vtdb.YYYY-MM-DD.bak.
 
 material commands — the folder's materials.json, or --materials FILE:
   camcarve-vault material list [--materials FILE] [--json]
@@ -1452,6 +1469,12 @@ fn vtdb_flags(sub: &str) -> Option<Flags> {
         "tree" => f(&[], &["json"], 1),
         "show" => f(&[], &["json"], 2),
         "set" => f(&["material", "machine"], &[], 64),
+        "add" => f(&["folder"], &[], 64),
+        "copy" => f(&["folder", "name"], &[], 2),
+        "remove" => f(&[], &[], 2),
+        "add-folder" | "remove-folder" => f(&[], &[], 2),
+        "add-cutting" => f(&["material", "machine", "copy-from"], &[], 64),
+        "remove-cutting" => f(&["material", "machine"], &[], 2),
         _ => None,
     }
 }
@@ -1466,7 +1489,9 @@ fn run_vtdb(args: &[String]) -> Result<ExitCode, String> {
         return Ok(ExitCode::SUCCESS);
     }
     let Some(spec) = vtdb_flags(sub) else {
-        eprint!("camcarve-vault: 'vtdb {sub}' is not a command; try tree, show or set\n\n{USAGE}");
+        eprint!(
+            "camcarve-vault: 'vtdb {sub}' is not a command; try tree, show, set, add, copy, remove, add-folder, remove-folder, add-cutting or remove-cutting\n\n{USAGE}"
+        );
         return Ok(ExitCode::from(2));
     };
     let cli = match Cli::parse(sub, &args[1..], &spec) {
@@ -1481,14 +1506,56 @@ fn run_vtdb(args: &[String]) -> Result<ExitCode, String> {
         return Ok(ExitCode::from(2));
     };
     let mut db = Vtdb::open(Path::new(file))?;
+    let second = || cli.positionals.get(1).map(String::as_str);
     match sub.as_str() {
         "tree" => cmd_vtdb_tree(&db, &cli),
-        "show" => {
-            let key = cli.positionals.get(1).ok_or("which tool? give its id or name")?;
-            cmd_vtdb_show(&db, key, cli.has("json"))
+        "show" => cmd_vtdb_show(&db, second().ok_or("which tool? give its id or name")?, cli.has("json")),
+        "set" => cmd_vtdb_set(&mut db, &cli),
+        "add" => cmd_vtdb_add(&mut db, &cli),
+        "copy" => cmd_vtdb_copy(&mut db, &cli),
+        "remove" => {
+            let tool = db.find(second().ok_or("which tool? give its id or name")?)?;
+            let backup = db.remove_tool(&tool.geometry)?;
+            report_backup(&backup);
+            println!("removed '{}' and its cutting data", tool.name);
+            Ok(ExitCode::SUCCESS)
         }
-        _ => cmd_vtdb_set(&mut db, &cli),
+        "add-folder" => {
+            let path = second().ok_or("which folder? give its path, such as \"MyTools/Spirals\"")?;
+            match db.add_folder(path)? {
+                (None, _) => println!("'{path}' is already there"),
+                (Some(_), backup) => {
+                    report_backup(&backup);
+                    println!("added the folder '{path}'");
+                }
+            }
+            Ok(ExitCode::SUCCESS)
+        }
+        "remove-folder" => {
+            let path = second().ok_or("which folder? give its path, such as \"MyTools/Spirals\"")?;
+            report_backup(&db.remove_folder(path)?);
+            println!("removed the folder '{path}'");
+            Ok(ExitCode::SUCCESS)
+        }
+        "add-cutting" => cmd_vtdb_add_cutting(&mut db, &cli),
+        _ => cmd_vtdb_remove_cutting(&mut db, &cli),
     }
+}
+
+fn report_backup(backup: &Option<PathBuf>) {
+    if let Some(b) = backup {
+        println!("backed up to {}", b.display());
+    }
+}
+
+/// COLUMN=VALUE arguments from the `skip`th positional on.
+fn column_values(cli: &Cli, skip: usize) -> Result<Vec<(String, String)>, String> {
+    let mut changes = Vec::new();
+    for p in cli.positionals.iter().skip(skip) {
+        let (k, v) = p.split_once('=').ok_or_else(|| format!("'{p}' isn't COLUMN=VALUE"))?;
+        changes.push((k.trim().to_string(), v.to_string()));
+    }
+    Ok(changes)
 }
 
 fn json_out<T: serde::Serialize>(v: &T) -> Result<ExitCode, String> {
@@ -1497,23 +1564,21 @@ fn json_out<T: serde::Serialize>(v: &T) -> Result<ExitCode, String> {
 }
 
 fn cmd_vtdb_tree(db: &Vtdb, cli: &Cli) -> Result<ExitCode, String> {
-    let tools = db.tools()?;
+    let lines = db.outline()?;
     if cli.has("json") {
-        return json_out(&tools);
+        return json_out(&lines);
     }
-    let mut last: Vec<String> = Vec::new();
-    for t in &tools {
-        // Print each folder the first time it is reached.
-        let common = last.iter().zip(&t.path).take_while(|(a, b)| a == b).count();
-        for (depth, folder) in t.path.iter().enumerate().skip(common) {
-            println!("{}{folder}/", "  ".repeat(depth));
+    for l in &lines {
+        match l {
+            Line::Folder { name, path, .. } => println!("{}{name}/", "  ".repeat(path.len())),
+            Line::Tool(t) => {
+                let short: String = t.geometry.chars().take(8).collect();
+                let outside = if t.entry.is_none() { "  (in no folder)" } else { "" };
+                println!("{}{}  [{short}] {}{outside}", "  ".repeat(t.path.len()), t.name, vtdb_type(t.tool_type));
+            }
         }
-        last = t.path.clone();
-        let short: String = t.geometry.chars().take(8).collect();
-        let outside = if t.entry.is_none() { "  (in no folder)" } else { "" };
-        println!("{}{}  [{short}] {}{outside}", "  ".repeat(t.path.len()), t.name, vtdb_type(t.tool_type));
     }
-    if tools.is_empty() {
+    if lines.is_empty() {
         println!("(no tools)");
     }
     Ok(ExitCode::SUCCESS)
@@ -1597,11 +1662,7 @@ fn cmd_vtdb_show(db: &Vtdb, key: &str, json: bool) -> Result<ExitCode, String> {
 
 fn cmd_vtdb_set(db: &mut Vtdb, cli: &Cli) -> Result<ExitCode, String> {
     let key = cli.positionals.get(1).ok_or("which tool? give its id or name")?;
-    let mut changes = Vec::new();
-    for p in &cli.positionals[2..] {
-        let (k, v) = p.split_once('=').ok_or_else(|| format!("'{p}' isn't COLUMN=VALUE"))?;
-        changes.push((k.trim().to_string(), v.to_string()));
-    }
+    let changes = column_values(cli, 2)?;
     if changes.is_empty() {
         return Err("nothing to change: give COLUMN=VALUE after the tool".into());
     }
@@ -1614,32 +1675,12 @@ fn cmd_vtdb_set(db: &mut Vtdb, cli: &Cli) -> Result<ExitCode, String> {
             Target::Geometry(tool.tool.geometry.clone())
         }
         Some(material) => {
-            let any = matches!(material.trim().to_ascii_lowercase().as_str(), "any" | "none" | "");
-            let matches_named = |n: &Option<camcarve_vault::vtdb::Named>, want: &str| {
-                n.as_ref().is_some_and(|n| n.id == want || n.name.eq_ignore_ascii_case(want.trim()))
-            };
-            let rows: Vec<_> = tool
-                .cutting
-                .iter()
-                .filter(|c| if any { c.material.is_none() } else { matches_named(&c.material, material) })
-                .filter(|c| cli.get("machine").is_none_or(|m| matches_named(&c.machine, m)))
-                .collect();
-            let what = format!(
-                "{}{}",
-                if any { "any material".to_string() } else { material.to_string() },
-                cli.get("machine").map(|m| format!(" on {m}")).unwrap_or_default()
-            );
-            match rows.as_slice() {
-                [c] => Target::Cutting(c.data.get("id").as_str().unwrap_or_default().to_string()),
-                [] => return Err(format!("'{}' has no cutting data for {what}; add it in Vectric first", tool.tool.name)),
-                _ => return Err(format!("'{}' has cutting data for {what} on several machines; pick one with --machine", tool.tool.name)),
-            }
+            let row = tool.cutting_for(Some(material), cli.get("machine")).map_err(|e| format!("{e}; add it with add-cutting"))?;
+            Target::Cutting(row.data.get("id").as_str().unwrap_or_default().to_string())
         }
     };
     let report = db.set(&target, &changes)?;
-    if let Some(b) = &report.backup {
-        println!("backed up to {}", b.display());
-    }
+    report_backup(&report.backup);
     if report.changed.is_empty() {
         println!("no change: '{}' already had those values", tool.tool.name);
     }
@@ -1647,6 +1688,59 @@ fn cmd_vtdb_set(db: &mut Vtdb, cli: &Cli) -> Result<ExitCode, String> {
         let show = |v: &camcarve_vault::vtdb::Cell| if v.is_null() { "(none)".to_string() } else { v.to_string() };
         println!("{}: {} {} → {}", tool.tool.name, c.column, show(&c.before), show(&c.after));
     }
+    Ok(ExitCode::SUCCESS)
+}
+
+fn cmd_vtdb_add(db: &mut Vtdb, cli: &Cli) -> Result<ExitCode, String> {
+    let folder = db.find_folder(cli.get_required("folder", "which folder? give its path (\"/\" for the top)")?)?;
+    let changes = column_values(cli, 1)?;
+    let added = db.add_tool(folder, &changes)?;
+    report_backup(&added.backup);
+    let tool = db.find(&added.geometry)?;
+    println!("added '{}' [{}]; it has no cutting data yet: give it some with add-cutting", tool.name, &added.geometry[..8]);
+    Ok(ExitCode::SUCCESS)
+}
+
+fn cmd_vtdb_copy(db: &mut Vtdb, cli: &Cli) -> Result<ExitCode, String> {
+    let key = cli.positionals.get(1).ok_or("which tool? give its id or name")?;
+    let folder = cli.get("folder").map(|f| db.find_folder(f)).transpose()?;
+    let name = cli.get("name").map(str::trim).filter(|n| !n.is_empty());
+    let original = db.find(key)?;
+    let added = db.copy_tool(key, folder, name)?;
+    report_backup(&added.backup);
+    let copy = db.find(&added.geometry)?;
+    let at = if copy.path.is_empty() { "the top".to_string() } else { copy.path.join(" / ") };
+    println!("copied '{}' to '{}' [{}] in {at}, with its cutting data", original.name, copy.name, &added.geometry[..8]);
+    Ok(ExitCode::SUCCESS)
+}
+
+fn material_arg(cli: &Cli) -> Result<Option<&str>, String> {
+    let m = cli.get_required("material", "which material? give its name, or \"any\" for the machine-wide row")?;
+    Ok(if matches!(m.to_ascii_lowercase().as_str(), "any" | "none") { None } else { Some(m) })
+}
+
+fn cmd_vtdb_add_cutting(db: &mut Vtdb, cli: &Cli) -> Result<ExitCode, String> {
+    let key = cli.positionals.get(1).ok_or("which tool? give its id or name")?;
+    let material = material_arg(cli)?;
+    let changes = column_values(cli, 2)?;
+    let from = cli.get("copy-from").map(|f| if matches!(f.trim().to_ascii_lowercase().as_str(), "any" | "none") { None } else { Some(f) });
+    let tool = db.find(key)?;
+    let machine = db.pick_machine(cli.get("machine"))?;
+    let added = db.add_cutting(key, Some(&machine.id), material, from, &changes)?;
+    report_backup(&added.backup);
+    println!("added cutting data to '{}' for {} on {}", tool.name, material.unwrap_or("any material"), machine.name);
+    Ok(ExitCode::SUCCESS)
+}
+
+fn cmd_vtdb_remove_cutting(db: &mut Vtdb, cli: &Cli) -> Result<ExitCode, String> {
+    let key = cli.positionals.get(1).ok_or("which tool? give its id or name")?;
+    let material = material_arg(cli)?;
+    let tool = db.tool(key)?;
+    let row = tool.cutting_for(Some(material.unwrap_or("any")), cli.get("machine"))?;
+    let machine = row.machine.as_ref().map_or("any machine".to_string(), |m| m.name.clone());
+    let backup = db.remove_cutting(&row.entity)?;
+    report_backup(&backup);
+    println!("removed the cutting data of '{}' for {} on {machine}", tool.tool.name, material.unwrap_or("any material"));
     Ok(ExitCode::SUCCESS)
 }
 

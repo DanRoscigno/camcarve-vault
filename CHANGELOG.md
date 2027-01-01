@@ -11,6 +11,9 @@ release workflow refuses a tag `vX.Y.Z` without a `## X.Y.Z` section.
 - `camcarve-vault vtdb tree|show|set`: edit a Vectric Aspire or VCarve 11/12 tool database in place,
   through SQLite (`rusqlite`, bundled), changing only the named columns, with a daily backup and
   SQLite's integrity checks before each commit.
+- `camcarve-vault vtdb add | copy | remove | add-folder | remove-folder | add-cutting | remove-cutting`:
+  add, copy and remove tools, folders and cutting-data rows. New rows get Vectric-style UUIDs, copies
+  bring every column (and the tool's drill bank), and folder order stays without gaps.
 
 ## 0.4.1
 

@@ -151,6 +151,14 @@ pub struct ToolRef {
     pub tool_type: i64,
 }
 
+/// One line of the tree: a folder (`path` is the folders above it) or a tool.
+#[derive(Debug, Clone, PartialEq, serde::Serialize)]
+#[serde(tag = "kind", rename_all = "lowercase")]
+pub enum Line {
+    Folder { id: String, name: String, path: Vec<String> },
+    Tool(ToolRef),
+}
+
 /// A machine or a material, by id and name.
 #[derive(Debug, Clone, PartialEq, serde::Serialize)]
 pub struct Named {
@@ -174,6 +182,36 @@ pub struct Tool {
     pub tool: ToolRef,
     pub geometry: Row,
     pub cutting: Vec<CuttingRow>,
+}
+
+impl Tool {
+    /// The tool's cutting row for a material (a name or id; "any" for the machine-wide row) on
+    /// a machine (a name or id; None: whichever, if only one has it).
+    pub fn cutting_for(&self, material: Option<&str>, machine: Option<&str>) -> Result<&CuttingRow, String> {
+        let any = material.is_none_or(|m| matches!(m.trim().to_ascii_lowercase().as_str(), "any" | "none" | ""));
+        let is = |n: &Option<Named>, want: &str| n.as_ref().is_some_and(|n| n.id == want || n.name.eq_ignore_ascii_case(want.trim()));
+        let rows: Vec<&CuttingRow> = self
+            .cutting
+            .iter()
+            .filter(|c| if any { c.material.is_none() } else { is(&c.material, material.unwrap_or_default()) })
+            .filter(|c| machine.is_none_or(|m| is(&c.machine, m)))
+            .collect();
+        let what =
+            format!("{}{}", if any { "any material" } else { material.unwrap_or_default() }, machine.map(|m| format!(" on {m}")).unwrap_or_default());
+        match rows.as_slice() {
+            [c] => Ok(c),
+            [] => Err(format!("'{}' has no cutting data for {what}", self.tool.name)),
+            _ => Err(format!("'{}' has cutting data for {what} on several machines; pick one with --machine", self.tool.name)),
+        }
+    }
+}
+
+/// What an add or copy made.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Added {
+    pub geometry: String,
+    pub entry: Option<String>,
+    pub backup: Option<PathBuf>,
 }
 
 /// What a write changes: one geometry row, or one cutting-data row.
@@ -344,8 +382,9 @@ impl Vtdb {
         rows.collect::<Result<_, _>>().map_err(sql_err)
     }
 
-    /// Every tool, in tree order (depth first), then the geometries no entry points at.
-    pub fn tools(&self) -> Result<Vec<ToolRef>, String> {
+    /// The whole tree, depth first: each folder, then what is in it, in sibling order; then the
+    /// geometries no entry points at, at depth 0.
+    pub fn outline(&self) -> Result<Vec<Line>, String> {
         let nodes = self.tree()?;
         let mut geometry: BTreeMap<String, (String, i64)> = BTreeMap::new();
         let mut st = self.conn.prepare("SELECT id, name_format, tool_type FROM tool_geometry ORDER BY rowid").map_err(sql_err)?;
@@ -381,13 +420,12 @@ impl Vtdb {
                 let (gname, kind) = geometry.get(g).cloned().unwrap_or_default();
                 let name = if n.name.trim().is_empty() { gname } else { n.name.trim().to_string() };
                 seen.insert(g.clone());
-                out.push(ToolRef { geometry: g.clone(), entry: Some(n.id.clone()), path, name, tool_type: kind });
+                out.push(Line::Tool(ToolRef { geometry: g.clone(), entry: Some(n.id.clone()), path, name, tool_type: kind }));
                 continue;
             }
-            let mut sub = path;
-            if !n.name.trim().is_empty() {
-                sub.push(n.name.trim().to_string());
-            }
+            let mut sub = path.clone();
+            sub.push(n.name.trim().to_string());
+            out.push(Line::Folder { id: n.id.clone(), name: n.name.trim().to_string(), path });
             if let Some(list) = children.get(&Some(n.id.as_str())) {
                 stack.extend(list.iter().rev().map(|c| (*c, sub.clone())));
             }
@@ -395,10 +433,46 @@ impl Vtdb {
         for id in order {
             if !seen.contains(&id) {
                 let (name, kind) = geometry[&id].clone();
-                out.push(ToolRef { geometry: id, entry: None, path: Vec::new(), name, tool_type: kind });
+                out.push(Line::Tool(ToolRef { geometry: id, entry: None, path: Vec::new(), name, tool_type: kind }));
             }
         }
         Ok(out)
+    }
+
+    /// Every tool, in tree order, then the geometries no entry points at.
+    pub fn tools(&self) -> Result<Vec<ToolRef>, String> {
+        Ok(self
+            .outline()?
+            .into_iter()
+            .filter_map(|l| match l {
+                Line::Tool(t) => Some(t),
+                Line::Folder { .. } => None,
+            })
+            .collect())
+    }
+
+    /// Find a folder by its entry id or its path of names from the top, "/" between them (any
+    /// case). Empty or "/" is the top of the tree, None.
+    pub fn find_folder(&self, spec: &str) -> Result<Option<String>, String> {
+        let spec = spec.trim().trim_matches('/');
+        if spec.is_empty() {
+            return Ok(None);
+        }
+        let want: Vec<String> = spec.split('/').map(|s| s.trim().to_lowercase()).collect();
+        let mut found = Vec::new();
+        for l in self.outline()? {
+            if let Line::Folder { id, name, path } = l {
+                let full: Vec<String> = path.iter().chain([&name]).map(|p| p.to_lowercase()).collect();
+                if id == spec || full == want {
+                    found.push(id);
+                }
+            }
+        }
+        match found.as_slice() {
+            [id] => Ok(Some(id.clone())),
+            [] => Err(format!("no folder '{spec}'; give its path from the top, such as \"MyTools/End Mills\"")),
+            _ => Err(format!("several folders are called '{spec}'; give one's id: {}", found.join(", "))),
+        }
     }
 
     /// Find a tool by its geometry id, its tree entry id, a unique start of either (at least 4
@@ -489,6 +563,24 @@ impl Vtdb {
             return Err("nothing to change".into());
         }
         let table = target.table();
+        let values = self.parse_changes(table, changes)?;
+        let before =
+            self.rows_where(table, Some(("id", target.id())))?.into_iter().next().ok_or_else(|| format!("{table} has no row '{}'", target.id()))?;
+        let id = target.id().to_string();
+        let ((), backup) = self.write(|tx| update_row(tx, table, &id, &values))?;
+        let after = self.rows_where(table, Some(("id", target.id())))?.into_iter().next().unwrap_or_default();
+        let changed = values
+            .iter()
+            .filter_map(|(n, _)| {
+                let (b, a) = (before.get(n).clone(), after.get(n).clone());
+                (b != a).then(|| Changed { column: n.clone(), before: b, after: a })
+            })
+            .collect();
+        Ok(WriteReport { changed, backup })
+    }
+
+    /// Typed values for `changes` to a table's editable columns, or why not.
+    fn parse_changes(&self, table: &str, changes: &[(String, String)]) -> Result<Vec<(String, SqlValue)>, String> {
         let cols = self.columns(table)?;
         let mut values: Vec<(String, SqlValue)> = Vec::new();
         for (name, text) in changes {
@@ -502,33 +594,292 @@ impl Vtdb {
             if values.iter().any(|(n, _)| n == &c.name) {
                 return Err(format!("'{}' is given twice", c.name));
             }
-            values.push((c.name.clone(), parse_value(c, text)?));
+            values.push((c.name.clone(), parse_value(c, &alias(&c.name, text))?));
         }
-        let before =
-            self.rows_where(table, Some(("id", target.id())))?.into_iter().next().ok_or_else(|| format!("{table} has no row '{}'", target.id()))?;
-        let backup = self.backup_once()?;
+        Ok(values)
+    }
 
+    /// Run one change: the day's backup first, then `f` in a transaction committed only if
+    /// SQLite's checks pass afterwards. An error from `f` or the checks rolls everything back.
+    fn write<T>(&mut self, f: impl FnOnce(&Connection) -> Result<T, String>) -> Result<(T, Option<PathBuf>), String> {
+        let backup = self.backup_once()?;
         let tx = self.conn.transaction_with_behavior(TransactionBehavior::Immediate).map_err(sql_err)?;
-        let sets: Vec<String> = values.iter().enumerate().map(|(i, (n, _))| format!("{} = ?{}", ident(n), i + 1)).collect();
-        let sql = format!("UPDATE {} SET {} WHERE id = ?{}", ident(table), sets.join(", "), values.len() + 1);
-        let mut params: Vec<SqlValue> = values.iter().map(|(_, v)| v.clone()).collect();
-        params.push(SqlValue::Text(target.id().to_string()));
-        let n = tx.execute(&sql, params_from_iter(params)).map_err(sql_err)?;
-        if n != 1 {
-            return Err(format!("{table} has {n} rows with id '{}'; changed nothing", target.id()));
-        }
+        let out = f(&tx)?;
         check(&tx)?;
         tx.commit().map_err(sql_err)?;
+        Ok((out, backup))
+    }
 
-        let after = self.rows_where(table, Some(("id", target.id())))?.into_iter().next().unwrap_or_default();
-        let changed = values
+    /// Make a folder named by its path from the top, with every folder on the way that is
+    /// missing. Its id, and the backup when one was made; None when it was already there.
+    pub fn add_folder(&mut self, path: &str) -> Result<(Option<String>, Option<PathBuf>), String> {
+        let parts: Vec<String> = path.trim().trim_matches('/').split('/').map(|s| s.trim().to_string()).collect();
+        if parts.iter().any(String::is_empty) {
+            return Err(format!("'{path}' isn't a folder path; give names with \"/\" between them, such as \"MyTools/Spirals\""));
+        }
+        let mut parent: Option<String> = None;
+        let mut i = 0;
+        while i < parts.len() {
+            match self.find_folder(&parts[..=i].join("/")) {
+                Ok(id) => parent = id,
+                Err(e) if e.starts_with("no folder") => break,
+                Err(e) => return Err(e),
+            }
+            i += 1;
+        }
+        if i == parts.len() {
+            return Ok((None, None));
+        }
+        let rest = parts[i..].to_vec();
+        let (id, backup) = self.write(|tx| {
+            let mut parent = parent;
+            for name in &rest {
+                let id = new_uuid()?;
+                let order = next_order(tx, parent.as_deref())?;
+                insert_row(
+                    tx,
+                    "tool_tree_entry",
+                    &[
+                        ("id", SqlValue::Text(id.clone())),
+                        ("parent_group_id", parent.clone().map_or(SqlValue::Null, SqlValue::Text)),
+                        ("sibling_order", SqlValue::Integer(order)),
+                        ("name", SqlValue::Text(name.clone())),
+                        ("expanded", SqlValue::Integer(1)),
+                    ],
+                )?;
+                parent = Some(id);
+            }
+            Ok(parent)
+        })?;
+        Ok((id, backup))
+    }
+
+    /// Remove an empty folder.
+    pub fn remove_folder(&mut self, spec: &str) -> Result<Option<PathBuf>, String> {
+        let id = self.find_folder(spec)?.ok_or("the top of the tree isn't a folder that can be removed")?;
+        let inside: i64 =
+            self.conn.query_row("SELECT COUNT(*) FROM tool_tree_entry WHERE parent_group_id = ?1", [&id], |r| r.get(0)).map_err(sql_err)?;
+        if inside > 0 {
+            return Err(format!(
+                "the folder '{spec}' isn't empty ({inside} {} in it); move or remove them first",
+                if inside == 1 { "entry" } else { "entries" }
+            ));
+        }
+        let ((), backup) = self.write(|tx| remove_entry(tx, &id))?;
+        Ok(backup)
+    }
+
+    /// Add a tool: a geometry row with the given columns, in a folder (None: the top). The
+    /// columns must include `name_format`, `tool_type` and `units`; it starts with no cutting
+    /// data, as a new tool in Vectric does until it is given some.
+    pub fn add_tool(&mut self, folder: Option<String>, changes: &[(String, String)]) -> Result<Added, String> {
+        let values = self.parse_changes("tool_geometry", changes)?;
+        for need in ["name_format", "tool_type", "units"] {
+            if !values.iter().any(|(n, v)| n == need && *v != SqlValue::Null) {
+                return Err(format!("a new tool needs {need}=…"));
+            }
+        }
+        let geometry = new_uuid()?;
+        let entry = new_uuid()?;
+        let ((), backup) = self.write(|tx| {
+            let mut row: Vec<(&str, SqlValue)> = vec![("id", SqlValue::Text(geometry.clone()))];
+            row.extend(values.iter().map(|(n, v)| (n.as_str(), v.clone())));
+            insert_row(tx, "tool_geometry", &row)?;
+            let order = next_order(tx, folder.as_deref())?;
+            insert_entry(tx, &entry, folder.as_deref(), order, &geometry)
+        })?;
+        Ok(Added { geometry, entry: Some(entry), backup })
+    }
+
+    /// Copy a tool with all its cutting data: into `folder` (None: just after the original), and
+    /// named `name` (None: the original's name).
+    pub fn copy_tool(&mut self, key: &str, folder: Option<Option<String>>, name: Option<&str>) -> Result<Added, String> {
+        let tool = self.tool(key)?;
+        let old_entry = tool.tool.entry.clone();
+        let entry_node = match &old_entry {
+            Some(e) => self.tree()?.into_iter().find(|n| &n.id == e),
+            None => None,
+        };
+        let geometry = new_uuid()?;
+        let entry = new_uuid()?;
+        let has_banks = self.tables()?.iter().any(|t| t == "drill_bank_data") && self.tables()?.iter().any(|t| t == "drill_bank_drill");
+        let ((), backup) = self.write(|tx| {
+            let mut over: Vec<(&str, SqlValue)> = Vec::new();
+            if let Some(n) = name {
+                over.push(("name_format", SqlValue::Text(n.to_string())));
+            }
+            // A drill bank is copied too, so the two tools never share one.
+            if let (true, Some(bank)) = (has_banks, tool.geometry.get("drill_bank_data_id").as_str()) {
+                let new_bank = copy_row(tx, "drill_bank_data", bank, &[])?;
+                let drills: Vec<String> = ids_where(tx, "drill_bank_drill", "drill_bank_data_id", bank)?;
+                for d in drills {
+                    copy_row(tx, "drill_bank_drill", &d, &[("drill_bank_data_id", SqlValue::Text(new_bank.clone()))])?;
+                }
+                over.push(("drill_bank_data_id", SqlValue::Text(new_bank)));
+            }
+            copy_row_as(tx, "tool_geometry", &tool.tool.geometry, &geometry, &over)?;
+            for c in &tool.cutting {
+                let cut = copy_row(tx, "tool_cutting_data", c.data.get("id").as_str().unwrap_or_default(), &[])?;
+                copy_row(
+                    tx,
+                    "tool_entity",
+                    &c.entity,
+                    &[("tool_geometry_id", SqlValue::Text(geometry.clone())), ("tool_cutting_data_id", SqlValue::Text(cut))],
+                )?;
+            }
+            let (parent, order) = match (&folder, &entry_node) {
+                (Some(f), _) => (f.clone(), next_order(tx, f.as_deref())?),
+                (None, Some(n)) => {
+                    make_room(tx, n.parent.as_deref(), n.order + 1)?;
+                    (n.parent.clone(), n.order + 1)
+                }
+                (None, None) => (None, next_order(tx, None)?),
+            };
+            match &entry_node {
+                Some(n) => {
+                    let mut over = vec![
+                        ("parent_group_id", parent.map_or(SqlValue::Null, SqlValue::Text)),
+                        ("sibling_order", SqlValue::Integer(order)),
+                        ("tool_geometry_id", SqlValue::Text(geometry.clone())),
+                    ];
+                    if name.is_some() {
+                        // The new name is the geometry's; an entry name would hide it.
+                        over.push(("name", SqlValue::Null));
+                    }
+                    copy_row_as(tx, "tool_tree_entry", &n.id, &entry, &over).map(|_| ())
+                }
+                None => insert_entry(tx, &entry, parent.as_deref(), order, &geometry),
+            }
+        })?;
+        Ok(Added { geometry, entry: Some(entry), backup })
+    }
+
+    /// Remove a tool: its tree entry, geometry, cutting data and drill bank.
+    pub fn remove_tool(&mut self, key: &str) -> Result<Option<PathBuf>, String> {
+        let tool = self.tool(key)?;
+        let has_banks = self.tables()?.iter().any(|t| t == "drill_bank_data") && self.tables()?.iter().any(|t| t == "drill_bank_drill");
+        let ((), backup) = self.write(|tx| {
+            for e in ids_where(tx, "tool_tree_entry", "tool_geometry_id", &tool.tool.geometry)? {
+                remove_entry(tx, &e)?;
+            }
+            for c in &tool.cutting {
+                remove_cutting_row(tx, &c.entity)?;
+            }
+            exec(tx, "DELETE FROM tool_geometry WHERE id = ?1", &[SqlValue::Text(tool.tool.geometry.clone())])?;
+            if let (true, Some(bank)) = (has_banks, tool.geometry.get("drill_bank_data_id").as_str()) {
+                let still: Vec<String> = ids_where(tx, "tool_geometry", "drill_bank_data_id", bank)?;
+                if still.is_empty() {
+                    exec(tx, "DELETE FROM drill_bank_drill WHERE drill_bank_data_id = ?1", &[SqlValue::Text(bank.to_string())])?;
+                    exec(tx, "DELETE FROM drill_bank_data WHERE id = ?1", &[SqlValue::Text(bank.to_string())])?;
+                }
+            }
+            Ok(())
+        })?;
+        Ok(backup)
+    }
+
+    /// Find a machine or material by id or name (any case).
+    fn find_named(&self, table: &str, key: &str) -> Result<Named, String> {
+        let all = self.names(table)?;
+        let found: Vec<&Named> = all.iter().filter(|n| n.id == key.trim() || n.name.eq_ignore_ascii_case(key.trim())).collect();
+        match found.as_slice() {
+            [n] => Ok((*n).clone()),
+            [] => Err(format!(
+                "no {table} '{key}' in this database; it has: {}",
+                if all.is_empty() { "none".to_string() } else { all.iter().map(|n| n.name.as_str()).collect::<Vec<_>>().join(", ") }
+            )),
+            _ => Err(format!("several {table}s are called '{key}'; give one's id")),
+        }
+    }
+
+    /// The machine a cutting row is for: the named one, or the database's only machine.
+    pub fn pick_machine(&self, key: Option<&str>) -> Result<Named, String> {
+        match key {
+            Some(k) => self.find_named("machine", k),
+            None => {
+                let all = self.machines()?;
+                match all.as_slice() {
+                    [m] => Ok(m.clone()),
+                    [] => Err("this database has no machines; add one in Vectric first".into()),
+                    _ => Err(format!(
+                        "this database has several machines; pick one with --machine: {}",
+                        all.iter().map(|m| m.name.as_str()).collect::<Vec<_>>().join(", ")
+                    )),
+                }
+            }
+        }
+    }
+
+    /// Give a tool cutting data for a machine and a material (None: any material, the
+    /// machine-wide row). It starts as a copy of `from` when given, else empty in the tool's own
+    /// units, then takes `changes`.
+    pub fn add_cutting(
+        &mut self,
+        key: &str,
+        machine: Option<&str>,
+        material: Option<&str>,
+        from: Option<Option<&str>>,
+        changes: &[(String, String)],
+    ) -> Result<Added, String> {
+        let tool = self.tool(key)?;
+        let machine = self.pick_machine(machine)?;
+        let material = material.map(|m| self.find_named("material", m)).transpose()?;
+        let what = format!("{} on {}", material.as_ref().map_or("any material", |m| m.name.as_str()), machine.name);
+        if tool
+            .cutting
             .iter()
-            .filter_map(|(n, _)| {
-                let (b, a) = (before.get(n).clone(), after.get(n).clone());
-                (b != a).then(|| Changed { column: n.clone(), before: b, after: a })
-            })
-            .collect();
-        Ok(WriteReport { changed, backup })
+            .any(|c| c.machine.as_ref().map(|m| &m.id) == Some(&machine.id) && c.material.as_ref().map(|m| &m.id) == material.as_ref().map(|m| &m.id))
+        {
+            return Err(format!("'{}' already has cutting data for {what}; change it with set", tool.tool.name));
+        }
+        let source = match from {
+            None => None,
+            Some(m) => Some(tool.cutting_for(m, Some(&machine.id))?.data.get("id").as_str().unwrap_or_default().to_string()),
+        };
+        let values = self.parse_changes("tool_cutting_data", changes)?;
+        // Vectric's own units codes: inches and in/min for an inch tool, mm and mm/min for a mm one.
+        let inch = tool.geometry.get("units").as_i64() == Some(1);
+        let entity = new_uuid()?;
+        let cut = new_uuid()?;
+        let geometry = tool.tool.geometry.clone();
+        let ((), backup) = self.write(|tx| {
+            match &source {
+                Some(s) => {
+                    copy_row_as(tx, "tool_cutting_data", s, &cut, &[])?;
+                }
+                None => insert_row(
+                    tx,
+                    "tool_cutting_data",
+                    &[
+                        ("id", SqlValue::Text(cut.clone())),
+                        ("rate_units", SqlValue::Integer(if inch { 4 } else { 1 })),
+                        ("length_units", SqlValue::Integer(if inch { 1 } else { 0 })),
+                    ],
+                )?,
+            }
+            if !values.is_empty() {
+                update_row(tx, "tool_cutting_data", &cut, &values)?;
+            }
+            insert_row(
+                tx,
+                "tool_entity",
+                &[
+                    ("id", SqlValue::Text(entity.clone())),
+                    ("material_id", material.as_ref().map_or(SqlValue::Null, |m| SqlValue::Text(m.id.clone()))),
+                    ("machine_id", SqlValue::Text(machine.id.clone())),
+                    ("tool_geometry_id", SqlValue::Text(geometry.clone())),
+                    ("tool_cutting_data_id", SqlValue::Text(cut.clone())),
+                ],
+            )
+        })?;
+        Ok(Added { geometry, entry: None, backup })
+    }
+
+    /// Remove one cutting-data row of a tool, by its entity id.
+    pub fn remove_cutting(&mut self, entity: &str) -> Result<Option<PathBuf>, String> {
+        let entity = entity.to_string();
+        let ((), backup) = self.write(|tx| remove_cutting_row(tx, &entity))?;
+        Ok(backup)
     }
 
     /// The backup for today, when there is none yet: `NAME.vtdb.YYYY-MM-DD.bak` beside the file.
@@ -548,6 +899,183 @@ impl Vtdb {
         self.conn.execute("VACUUM INTO ?1", [s]).map_err(|e| format!("couldn't make the backup {}: {}", to.display(), sql_err(e)))?;
         Ok(Some(to))
     }
+}
+
+/// A new id in Vectric's spelling: a version 4 UUID, lower case, with hyphens.
+pub fn new_uuid() -> Result<String, String> {
+    let mut b = [0u8; 16];
+    getrandom::fill(&mut b).map_err(|e| format!("no random source for a new id: {e}"))?;
+    b[6] = (b[6] & 0x0f) | 0x40;
+    b[8] = (b[8] & 0x3f) | 0x80;
+    let h: String = b.iter().map(|x| format!("{x:02x}")).collect();
+    Ok(format!("{}-{}-{}-{}-{}", &h[0..8], &h[8..12], &h[12..16], &h[16..20], &h[20..32]))
+}
+
+/// Words for Vectric's codes, so `tool_type=end mill` or `units=in` can be typed.
+fn alias(column: &str, text: &str) -> String {
+    let t = text.trim().to_ascii_lowercase().replace(['_', '-'], " ");
+    let code = match column {
+        "tool_type" => match t.as_str() {
+            "ball nose" | "ballnose" => Some(0),
+            "end mill" | "endmill" => Some(1),
+            "radiused end mill" | "bull nose" | "bullnose" => Some(2),
+            "v bit" | "vbit" => Some(3),
+            "engraving" => Some(4),
+            "tapered ball nose" => Some(5),
+            "drill" => Some(6),
+            "form tool" | "form" => Some(8),
+            "diamond drag" => Some(9),
+            _ => None,
+        },
+        "units" | "length_units" | "dimensions_units" => match t.as_str() {
+            "mm" | "millimetres" | "millimeters" => Some(0),
+            "in" | "inch" | "inches" => Some(1),
+            _ => None,
+        },
+        "rate_units" => match t.as_str() {
+            "mm/s" | "mm/sec" => Some(0),
+            "mm/min" => Some(1),
+            "m/min" => Some(2),
+            "in/s" | "in/sec" => Some(3),
+            "in/min" | "ipm" => Some(4),
+            "ft/min" => Some(5),
+            _ => None,
+        },
+        _ => None,
+    };
+    code.map_or_else(|| text.to_string(), |c: i64| c.to_string())
+}
+
+fn exec(conn: &Connection, sql: &str, params: &[SqlValue]) -> Result<usize, String> {
+    conn.execute(sql, params_from_iter(params.iter())).map_err(sql_err)
+}
+
+fn table_columns(conn: &Connection, table: &str) -> Result<Vec<String>, String> {
+    let mut st = conn.prepare(&format!("PRAGMA table_info({})", ident(table))).map_err(sql_err)?;
+    let rows = st.query_map([], |r| r.get::<_, String>(1)).map_err(sql_err)?;
+    rows.collect::<Result<_, _>>().map_err(sql_err)
+}
+
+fn update_row(conn: &Connection, table: &str, id: &str, values: &[(String, SqlValue)]) -> Result<(), String> {
+    let sets: Vec<String> = values.iter().enumerate().map(|(i, (n, _))| format!("{} = ?{}", ident(n), i + 1)).collect();
+    let sql = format!("UPDATE {} SET {} WHERE id = ?{}", ident(table), sets.join(", "), values.len() + 1);
+    let mut params: Vec<SqlValue> = values.iter().map(|(_, v)| v.clone()).collect();
+    params.push(SqlValue::Text(id.to_string()));
+    match exec(conn, &sql, &params)? {
+        1 => Ok(()),
+        n => Err(format!("{table} has {n} rows with id '{id}'; changed nothing")),
+    }
+}
+
+fn insert_row(conn: &Connection, table: &str, values: &[(&str, SqlValue)]) -> Result<(), String> {
+    let cols: Vec<String> = values.iter().map(|(n, _)| ident(n)).collect();
+    let marks: Vec<String> = (1..=values.len()).map(|i| format!("?{i}")).collect();
+    let sql = format!("INSERT INTO {} ({}) VALUES ({})", ident(table), cols.join(", "), marks.join(", "));
+    let params: Vec<SqlValue> = values.iter().map(|(_, v)| v.clone()).collect();
+    exec(conn, &sql, &params).map(|_| ())
+}
+
+/// Copy a row under a new id, every column as it is but those in `over`. The new id.
+fn copy_row(conn: &Connection, table: &str, id: &str, over: &[(&str, SqlValue)]) -> Result<String, String> {
+    let new = new_uuid()?;
+    copy_row_as(conn, table, id, &new, over)?;
+    Ok(new)
+}
+
+/// Copy a row under the id `new`: columns a later Vectric adds are copied too.
+fn copy_row_as(conn: &Connection, table: &str, id: &str, new: &str, over: &[(&str, SqlValue)]) -> Result<(), String> {
+    let cols = table_columns(conn, table)?;
+    let mut params: Vec<SqlValue> = vec![SqlValue::Text(new.to_string())];
+    let picks: Vec<String> = cols
+        .iter()
+        .map(|c| {
+            if c == "id" {
+                "?1".to_string()
+            } else if let Some((_, v)) = over.iter().find(|(n, _)| n == c) {
+                params.push(v.clone());
+                format!("?{}", params.len())
+            } else {
+                ident(c)
+            }
+        })
+        .collect();
+    params.push(SqlValue::Text(id.to_string()));
+    let list: Vec<String> = cols.iter().map(|c| ident(c)).collect();
+    let sql = format!("INSERT INTO {t} ({}) SELECT {} FROM {t} WHERE id = ?{}", list.join(", "), picks.join(", "), params.len(), t = ident(table));
+    match exec(conn, &sql, &params)? {
+        1 => Ok(()),
+        n => Err(format!("{table} has {n} rows with id '{id}'; copied nothing")),
+    }
+}
+
+fn ids_where(conn: &Connection, table: &str, column: &str, value: &str) -> Result<Vec<String>, String> {
+    let mut st = conn.prepare(&format!("SELECT id FROM {} WHERE {} = ?1", ident(table), ident(column))).map_err(sql_err)?;
+    let rows = st.query_map([value], |r| r.get::<_, String>(0)).map_err(sql_err)?;
+    rows.collect::<Result<_, _>>().map_err(sql_err)
+}
+
+fn parent_value(parent: Option<&str>) -> SqlValue {
+    parent.map_or(SqlValue::Null, |p| SqlValue::Text(p.to_string()))
+}
+
+/// The sibling order after the last entry in a folder (None: the top).
+fn next_order(conn: &Connection, parent: Option<&str>) -> Result<i64, String> {
+    conn.query_row("SELECT COALESCE(MAX(sibling_order) + 1, 0) FROM tool_tree_entry WHERE parent_group_id IS ?1", [parent_value(parent)], |r| {
+        r.get(0)
+    })
+    .map_err(sql_err)
+}
+
+/// Move a folder's entries from `order` on one place down, to free `order`. Done in two steps
+/// (through negative numbers) so no two entries ever share a place on the way.
+fn make_room(conn: &Connection, parent: Option<&str>, order: i64) -> Result<(), String> {
+    let p = parent_value(parent);
+    exec(
+        conn,
+        "UPDATE tool_tree_entry SET sibling_order = -(sibling_order + 1) WHERE parent_group_id IS ?1 AND sibling_order >= ?2",
+        &[p.clone(), SqlValue::Integer(order)],
+    )?;
+    exec(conn, "UPDATE tool_tree_entry SET sibling_order = -sibling_order WHERE parent_group_id IS ?1 AND sibling_order < 0", &[p])?;
+    Ok(())
+}
+
+fn insert_entry(conn: &Connection, id: &str, parent: Option<&str>, order: i64, geometry: &str) -> Result<(), String> {
+    insert_row(
+        conn,
+        "tool_tree_entry",
+        &[
+            ("id", SqlValue::Text(id.to_string())),
+            ("parent_group_id", parent_value(parent)),
+            ("sibling_order", SqlValue::Integer(order)),
+            ("tool_geometry_id", SqlValue::Text(geometry.to_string())),
+        ],
+    )
+}
+
+/// Remove a tree entry and close the gap it leaves among its siblings.
+fn remove_entry(conn: &Connection, id: &str) -> Result<(), String> {
+    let (parent, order): (Option<String>, i64) = conn
+        .query_row("SELECT parent_group_id, sibling_order FROM tool_tree_entry WHERE id = ?1", [id], |r| Ok((r.get(0)?, r.get(1)?)))
+        .map_err(sql_err)?;
+    exec(conn, "DELETE FROM tool_tree_entry WHERE id = ?1", &[SqlValue::Text(id.to_string())])?;
+    let p = parent_value(parent.as_deref());
+    exec(
+        conn,
+        "UPDATE tool_tree_entry SET sibling_order = -(sibling_order - 1) WHERE parent_group_id IS ?1 AND sibling_order > ?2",
+        &[p.clone(), SqlValue::Integer(order)],
+    )?;
+    exec(conn, "UPDATE tool_tree_entry SET sibling_order = -sibling_order WHERE parent_group_id IS ?1 AND sibling_order < 0", &[p])?;
+    Ok(())
+}
+
+/// Remove an entity and its cutting data, unless another entity shares that cutting data.
+fn remove_cutting_row(conn: &Connection, entity: &str) -> Result<(), String> {
+    let cut: String = conn.query_row("SELECT tool_cutting_data_id FROM tool_entity WHERE id = ?1", [entity], |r| r.get(0)).map_err(sql_err)?;
+    exec(conn, "DELETE FROM tool_entity WHERE id = ?1", &[SqlValue::Text(entity.to_string())])?;
+    if ids_where(conn, "tool_entity", "tool_cutting_data_id", &cut)?.is_empty() {
+        exec(conn, "DELETE FROM tool_cutting_data WHERE id = ?1", &[SqlValue::Text(cut)])?;
+    }
+    Ok(())
 }
 
 fn editable(c: &ColumnInfo) -> bool {
