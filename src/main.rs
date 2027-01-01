@@ -190,6 +190,13 @@ examples:
 ";
 
 fn main() -> ExitCode {
+    // Rust ignores SIGPIPE, so printing into a closed pipe (`vtdb tree ... | head`) panics; with the
+    // default action the program just ends, as other command-line tools do.
+    #[cfg(unix)]
+    // SAFETY: called first, on the only thread, with a valid signal and the default handler.
+    unsafe {
+        libc::signal(libc::SIGPIPE, libc::SIG_DFL);
+    }
     let args: Vec<String> = std::env::args().skip(1).collect();
     match run(&args) {
         Ok(code) => code,

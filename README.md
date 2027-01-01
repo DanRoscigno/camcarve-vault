@@ -288,6 +288,35 @@ folder, at its end or at `--position N` (1 the first), or `--before` / `--after`
 a folder can't go inside itself, and a tool in no folder is given a place. Machines and materials
 must already be in the database. `tool_type`, `units` and
 `rate_units` take words as well as Vectric's codes (`end mill`, `v bit`, `in`, `mm/min`, …).
+Names that are Vectric templates (`{Tool Type} ({Diameter|F}{Units Short})`) are shown filled in,
+as Vectric shows them (`Ball Nose (1/8")`); the template itself is kept.
+
+### Aspire's or VCarve's own tool database
+
+Aspire and VCarve keep the tool database they use in
+`C:\ProgramData\Vectric\<Aspire or VCarve>\V<version>\ToolDatabase\tools.vtdb`. From the Mac side of
+Parallels that is, for Aspire 12.5 on a VM named "Windows 11":
+
+```sh
+T="/Volumes/[C] Windows 11.hidden/ProgramData/Vectric/Aspire/V12.5/ToolDatabase/tools.vtdb"
+camcarve-vault vtdb tree "$T"
+camcarve-vault-ui "$(dirname "$T")"     # the page, on that folder
+```
+
+**Close Aspire's Tool Database window first,** and any tool picker (VCarve's too). Aspire opens
+the database only while something needs it, keeping a `tools.vtdb-shm` file beside it meanwhile,
+and the Vault refuses the file until that is gone. Aspire itself can stay open (checked with Aspire
+12.5: an edit made with the window closed shows when it is opened again). File locks don't reach across a
+Parallels shared folder, so that file is the only sign the Mac side has that Vectric is using the
+database; edits made under a running Aspire could be lost, or lose Aspire's. If neither program
+is running and the file stays, open and close the database in Aspire once, or delete
+`tools.vtdb-shm`. (The Mac's own `sqlite3` command leaves one behind too.)
+
+The Vault opens a `.vtdb` with SQLite's exclusive locking: it keeps the write-ahead log's index
+in its own memory rather than in a shared `-shm` file, which can't work between the Mac and
+Windows (over a Parallels shared folder SQLite can't open such a file otherwise), and it holds
+the database from its first read until it closes it. The daily backup lands beside the file,
+`tools.vtdb.YYYY-MM-DD.bak`, as well as Aspire's own backups in `...\V<version>\Backups\ToolDatabase`.
 
 ### In the browser
 

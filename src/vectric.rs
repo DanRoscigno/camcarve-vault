@@ -321,8 +321,11 @@ fn make_tool(t: &Table, g: &[Value], entry_name: &str, entry_notes: &str) -> Res
     let raw = |c: &str| num(t, g, c).unwrap_or(0.0);
     let diameter = raw("diameter");
     let angle = raw("included_angle");
-    let name =
-        if entry_name.is_empty() { expand(&text(t, g, "name_format").unwrap_or_default(), kind_code, unit, t, g) } else { entry_name.to_string() };
+    let name = if entry_name.is_empty() {
+        expand(&text(t, g, "name_format").unwrap_or_default(), kind_code, unit, &|c| num(t, g, c).unwrap_or(0.0))
+    } else {
+        entry_name.to_string()
+    };
     let name = if name.trim().is_empty() { format!("{} {}", type_label(kind_code), fmt_len(diameter, unit, None)) } else { name };
     let (kind, angle_deg) = match kind_code {
         0 => (ToolKind::BallNose, 0.0),
@@ -513,7 +516,8 @@ fn fraction(v: f64) -> Option<String> {
 /// stored included angle, as Aspire shows it), `{Flat Diameter}`, `{Tip Radius}`,
 /// `{Flutes}`, each optionally `|F` (an inch fraction) or `|.N` (N decimals). Placeholders it
 /// can't fill (`{Line Width}`) are dropped.
-fn expand(format: &str, code: i64, unit: i64, t: &Table, g: &[Value]) -> String {
+/// `n` gives a geometry column's value (0 when it has none).
+pub(crate) fn expand(format: &str, code: i64, unit: i64, n: &dyn Fn(&str) -> f64) -> String {
     let mut out = String::new();
     let mut rest = format;
     while let Some(open) = rest.find('{') {
@@ -529,7 +533,6 @@ fn expand(format: &str, code: i64, unit: i64, t: &Table, g: &[Value]) -> String 
             Some((k, s)) => (k.trim(), Some(s.trim())),
             None => (inner.trim(), None),
         };
-        let n = |c: &str| num(t, g, c).unwrap_or(0.0);
         let value = match key.to_ascii_lowercase().as_str() {
             "tool type" => type_label(code).to_string(),
             "diameter" => fmt_len(n("diameter"), unit, spec),

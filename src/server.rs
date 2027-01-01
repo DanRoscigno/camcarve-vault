@@ -121,6 +121,11 @@ fn write_lock() -> std::sync::MutexGuard<'static, ()> {
     WRITE.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
 }
 
+/// One Vectric database request at a time, reads too. The Vault opens a .vtdb with exclusive
+/// locking (see `Vtdb::open`), so a second connection meanwhile would be refused at once, not
+/// made to wait.
+static VTDB: Mutex<()> = Mutex::new(());
+
 /// Bind, announce, optionally open the browser, then serve until the process dies.
 pub fn run(dir: PathBuf, port: u16, open_browser: bool) -> std::io::Result<()> {
     if !dir.is_dir() {
@@ -1301,6 +1306,7 @@ fn null_or_id(v: &serde_json::Value, what: &str) -> Result<Option<String>, Strin
 
 fn vtdb_route(dir: &Path, req: &Request, segs: &[&str], if_match: Option<&str>) -> ApiResult {
     use crate::vtdb::Vtdb;
+    let _one_at_a_time = VTDB.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
     let pairs = |m: &BTreeMap<String, String>| m.iter().map(|(k, v)| (k.clone(), v.clone())).collect::<Vec<_>>();
     match (req.method.as_str(), segs) {
         ("GET", []) => list_vtdbs(dir),
@@ -1417,6 +1423,8 @@ fn vtdb_route(dir: &Path, req: &Request, segs: &[&str], if_match: Option<&str>) 
 fn not_found(e: String) -> ApiError {
     if e.ends_with("doesn't exist") {
         ApiError("404 Not Found", e)
+    } else if e.contains("is open in another program") {
+        ApiError("423 Locked", e)
     } else {
         ApiError("400 Bad Request", e)
     }

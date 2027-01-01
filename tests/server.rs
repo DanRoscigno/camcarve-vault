@@ -1453,3 +1453,28 @@ fn vectric_page_and_api() {
     let conn = rusqlite::Connection::open(dir.join("Tools.vtdb")).unwrap();
     assert_eq!(conn.query_row("PRAGMA integrity_check", [], |r| r.get::<_, String>(0)).unwrap(), "ok");
 }
+
+/// The page asks for several things at once. The Vault holds a .vtdb exclusively while it reads
+/// it, so the server takes these requests one at a time rather than refusing the ones that
+/// overlap; and a file Vectric has open (a -shm beside it) is refused as locked.
+#[test]
+fn vectric_requests_at_once_all_succeed_and_an_open_file_is_locked() {
+    let dir = vtdb_folder("vtdb-at-once");
+    let port = start(dir.clone());
+    let threads: Vec<_> = (0..24)
+        .map(|i| {
+            std::thread::spawn(move || {
+                let path = if i % 2 == 0 { "/api/vtdb/Tools.vtdb" } else { "/api/vtdb" };
+                req(port, "GET", path, None).0
+            })
+        })
+        .collect();
+    let statuses: Vec<u16> = threads.into_iter().map(|t| t.join().unwrap()).collect();
+    assert!(statuses.iter().all(|s| *s == 200), "{statuses:?}");
+    assert!(!dir.join("Tools.vtdb-shm").exists());
+
+    std::fs::write(dir.join("Tools.vtdb-shm"), b"").unwrap();
+    let (status, reply) = req_with(port, "GET", "/api/vtdb/Tools.vtdb", "", "");
+    assert_eq!(status, 423, "{reply}");
+    assert!(reply["error"].as_str().unwrap().contains("close Aspire or VCarve"), "{reply}");
+}

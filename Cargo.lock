@@ -13,6 +13,7 @@ name = "camcarve-vault"
 version = "0.4.1"
 dependencies = [
  "getrandom",
+ "libc",
  "rusqlite",
  "serde",
  "serde_json",
