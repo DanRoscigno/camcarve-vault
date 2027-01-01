@@ -404,3 +404,37 @@ fn a_drill_bank_goes_with_its_tool() {
     drop(db);
     assert_tidy(&path);
 }
+
+#[test]
+fn batch_saves_folders_by_parent_and_fingerprints() {
+    let path = fixture("batch");
+    let mut db = Vtdb::open(&path).unwrap();
+    let before = db.fingerprint().unwrap();
+    assert_eq!(db.fingerprint().unwrap(), before, "a fingerprint is stable while nothing changes");
+
+    let sets = vec![
+        (Target::Geometry("geo-em".into()), kv(&[("diameter", "0.3"), ("notes", "upcut")])),
+        (Target::Cutting("cut-em-oak".into()), kv(&[("feed_rate", "fast")])),
+    ];
+    assert!(db.set_many(&sets).unwrap_err().contains("takes a number"));
+    assert_eq!(db.fingerprint().unwrap(), before, "a refused batch changes nothing");
+    let sets = vec![
+        (Target::Geometry("geo-em".into()), kv(&[("diameter", "0.3"), ("notes", "upcut")])),
+        (Target::Cutting("cut-em-oak".into()), kv(&[("feed_rate", "90")])),
+        (Target::Entry("t-mills".into()), kv(&[("name", "Spirals")])),
+    ];
+    // The fixture's notes already say "upcut", so that one is no change: diameter, feed and the rename.
+    assert_eq!(db.set_many(&sets).unwrap().0, 3);
+    assert_ne!(db.fingerprint().unwrap(), before);
+    assert_eq!(db.find_folder("Library/Spirals").unwrap().as_deref(), Some("t-mills"));
+    // An entry's ids and order aren't edited.
+    assert!(db.set(&Target::Entry("t-mills".into()), &kv(&[("sibling_order", "5")])).unwrap_err().contains("the row's id"));
+
+    let (id, _) = db.add_folder_in(Some("t-root"), "Signs").unwrap();
+    assert_eq!(db.find_folder("Library/Signs").unwrap(), Some(id));
+    assert!(db.add_folder_in(Some("t-root"), "signs").unwrap_err().contains("already a folder 'signs'"));
+    assert!(db.add_folder_in(Some("t-em"), "x").unwrap_err().contains("no folder with id"));
+    assert!(db.add_folder_in(None, "a/b").unwrap_err().contains("without \"/\""));
+    drop(db);
+    assert_tidy(&path);
+}

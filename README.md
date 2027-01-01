@@ -37,7 +37,7 @@ cargo build --release
 ./target/release/camcarve-vault-ui ~/path/to/tool-databases    # opens http://127.0.0.1:8717
 ```
 
-`camcarve-vault-ui [FOLDER] [PORT]` — FOLDER defaults to the current directory, PORT to 8717. The server
+`camcarve-vault-ui [FOLDER] [PORT] [--no-browser]` — FOLDER defaults to the current directory, PORT to 8717; `--no-browser` starts the server without opening a browser tab. The server
 binds to 127.0.0.1 only; nothing leaves the machine. Other web pages open in the same browser
 can't reach it either: it answers only requests addressed to `127.0.0.1` or `localhost` (no DNS
 rebinding), refuses any `Origin` but its own, and takes only `application/json` bodies (which a
@@ -281,11 +281,33 @@ under new ids. Removing a tool removes its cutting data and drill bank; a folder
 when empty. Machines and materials must already be in the database. `tool_type`, `units` and
 `rate_units` take words as well as Vectric's codes (`end mill`, `v bit`, `in`, `mm/min`, …).
 
+### In the browser
+
+`camcarve-vault-ui FOLDER` also serves **Vectric** (the rail's last button, or `/vectric`): the
+folder's `.vtdb` files, each as Vectric's own tree of folders and tools beside an editor.
+
+- A tool shows the fields Vectric's own form shows for its type (a V-bit's angle and flat
+  diameter; a tapered ball nose's side angle, which is half the included angle Vectric stores, and
+  tip radius; …), in its units, and its cutting data one row at a
+  time: a material's, or the machine-wide row with the tool number. The stepover and clearance
+  stepover can be typed as a percentage of the diameter, and the chip load is worked out as Aspire does. **All fields**
+  shows every column Vectric keeps, as stored.
+- **Save** writes every change to the tool in one transaction, behind the day's backup; a refused
+  value names the field and changes nothing. Leaving a tool with unsaved changes asks first.
+- **＋ Tool** and **＋ Folder** add to the selected folder (or the selected tool's); a tool has
+  **Copy…** and **Remove…**, a folder can be renamed, and removed when empty. **Add cutting
+  data…** starts a row empty in the tool's units or as a copy of any of its rows.
+- The address keeps the file and the selection (`/vectric#file=MyTools.vtdb&tool=…`), so a reload
+  or a bookmark comes back to the same tool.
+- A change made since the page loaded the database (another tab, the command line, Vectric) is
+  never overwritten: the save is refused and the page offers to reload. Close Aspire and VCarve
+  before editing.
+
 Values are Vectric's own columns, in the row's own units as `show` prints them. `--material any` is
 the machine-wide row, where Vectric keeps the tool number. Ids and links between rows, and outlines,
 can't be edited. **Close Aspire and VCarve first**: they may write their copy back over the change.
 
-Each write first backs the file up to `NAME.vtdb.YYYY-MM-DD.bak` beside it (once a day), then runs
+Each write first backs the file up to `NAME.vtdb.YYYY-MM-DD.bak` beside it (once a day, by the UTC date), then runs
 in one transaction committed only if SQLite's integrity and foreign-key checks pass. Vectric keeps
 its databases in WAL mode (recent changes sit in `NAME.vtdb-wal` until SQLite folds them in): copy
 a `.vtdb` by hand only with Vectric closed. The file stays in Vectric's mode.

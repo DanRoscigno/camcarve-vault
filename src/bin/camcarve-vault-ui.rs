@@ -1,13 +1,17 @@
-//! Launch the CAMCarve Vault web UI: `camcarve-vault-ui [FOLDER] [PORT]`
+//! Launch the CAMCarve Vault web UI: `camcarve-vault-ui [FOLDER] [PORT] [--no-browser]`
 //!
 //! FOLDER is the directory of database files to manage (default: the current directory).
-//! PORT defaults to 8717. The browser opens itself; the server binds to 127.0.0.1 only.
+//! PORT defaults to 8717. The browser opens itself unless --no-browser is given; the server binds
+//! to 127.0.0.1 only.
 
 fn main() -> std::process::ExitCode {
     use std::path::PathBuf;
     use std::process::ExitCode;
-    const USAGE: &str = "usage: camcarve-vault-ui [FOLDER] [PORT]   (FOLDER: default the current directory; PORT: default 8717)";
-    let args: Vec<String> = std::env::args().skip(1).collect();
+    const USAGE: &str = "usage: camcarve-vault-ui [FOLDER] [PORT] [--no-browser]   (FOLDER: default the current directory; PORT: default 8717)";
+    let mut args: Vec<String> = std::env::args().skip(1).collect();
+    let before = args.len();
+    args.retain(|a| a != "--no-browser");
+    let open_browser = args.len() == before;
     if args.iter().any(|a| a == "-h" || a == "--help") {
         println!("{USAGE}");
         return ExitCode::SUCCESS;
@@ -36,7 +40,7 @@ fn main() -> std::process::ExitCode {
             }
         },
     };
-    if let Err(e) = camcarve_vault::server::run(dir, port, true) {
+    if let Err(e) = camcarve_vault::server::run(dir, port, open_browser) {
         eprintln!("camcarve-vault-ui: {e}");
         return ExitCode::FAILURE;
     }

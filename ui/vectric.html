@@ -1,0 +1,807 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Vectric tools — CAMCarve Vault</title>
+<link rel="icon" type="image/svg+xml" href="/logo.svg">
+<style>
+:root {
+  --bg: #0e1116; --panel: #151a22; --panel2: #1c2230; --line: #2a3342;
+  --text: #e6ebf2; --dim: #8b96a5; --accent: #5b9dff; --amber: #d29922;
+  --danger: #e5534b; --ok: #3fb950;
+}
+* { box-sizing: border-box; }
+html, body { height: 100%; }
+body { margin: 0; background: var(--bg); color: var(--text);
+  font: 14px/1.45 system-ui, -apple-system, "Segoe UI", Roboto, sans-serif; }
+button, input, select, textarea { font: inherit; color: inherit; }
+button { background: var(--panel2); border: 1px solid var(--line); border-radius: 8px; padding: 7px 13px; cursor: pointer; }
+button:hover { border-color: var(--dim); }
+button.primary { background: var(--accent); border-color: var(--accent); color: #0a1220; font-weight: 600; }
+button.danger { color: var(--danger); }
+button:disabled { opacity: .45; cursor: default; }
+button:focus-visible, summary:focus-visible, a:focus-visible { outline: 2px solid var(--accent); outline-offset: 1px; }
+input, select, textarea { background: var(--panel2); border: 1px solid var(--line); border-radius: 8px; padding: 7px 9px; width: 100%; }
+input:focus, select:focus, textarea:focus { outline: none; border-color: var(--accent); }
+input.changed, select.changed, textarea.changed { border-color: var(--amber); }
+input[readonly] { color: var(--dim); }
+
+#app { display: grid; grid-template-columns: 92px 330px 1fr; height: 100vh; }
+#rail { border-right: 1px solid var(--line); display: flex; flex-direction: column; gap: 4px; padding: 14px 8px; }
+#rail img { width: 36px; height: 36px; margin: 0 auto 12px; }
+#rail a { display: flex; flex-direction: column; align-items: center; gap: 5px; padding: 10px 2px; border-radius: 8px;
+  color: var(--dim); font-size: 12px; text-decoration: none; border: 1px solid transparent; }
+#rail a:hover { color: var(--text); background: var(--panel); }
+#rail a[aria-current] { color: var(--text); background: var(--panel2); border-color: var(--line); }
+#rail a[aria-current] svg { color: var(--accent); }
+#rail svg { width: 24px; height: 24px; }
+
+#sidebar { background: var(--panel); border-right: 1px solid var(--line); display: flex; flex-direction: column; min-height: 0; }
+#sidebar h1 { font-size: 17px; font-weight: 650; margin: 0; padding: 14px 16px 8px; }
+.filebar { margin: 0 12px 10px; padding-bottom: 10px; border-bottom: 1px solid var(--line); }
+.filebar label { font-size: 12px; color: var(--dim); }
+.filebar select { margin-top: 4px; font-weight: 600; }
+.sub { font-size: 12px; color: var(--dim); margin-top: 6px; }
+.caution { font-size: 12px; color: var(--amber); margin-top: 6px; }
+#search { margin: 0 12px 8px; width: calc(100% - 24px); }
+#tree { flex: 1; overflow-y: auto; padding: 0 0 8px; min-height: 0; }
+.node { display: flex; align-items: center; gap: 6px; width: 100%; text-align: left; background: none; border: none;
+  border-left: 2px solid transparent; border-radius: 0; padding: 5px 10px; cursor: pointer; white-space: nowrap; }
+.node:hover { background: var(--panel2); }
+.node.sel { background: var(--panel2); border-left-color: var(--accent); }
+.node .tw { width: 14px; color: var(--dim); flex-shrink: 0; text-align: center; }
+.node .nm { overflow: hidden; text-overflow: ellipsis; }
+.node.folder .nm { font-weight: 600; }
+.node .ty { color: var(--dim); font-size: 11px; margin-left: auto; padding-left: 8px; flex-shrink: 0; }
+.node.loose .nm { font-style: italic; }
+.sidefoot { border-top: 1px solid var(--line); padding: 10px 12px; display: flex; gap: 6px; }
+
+#main { overflow-y: auto; min-width: 0; }
+.center { display: flex; flex-direction: column; align-items: center; justify-content: center; height: 100%; gap: 12px;
+  color: var(--dim); text-align: center; padding: 20px; }
+.center h2 { color: var(--text); margin: 0; }
+.center code { background: var(--panel2); padding: 2px 6px; border-radius: 5px; }
+#banner { display: none; background: #3a2a0c; border-bottom: 1px solid var(--amber); color: var(--text); padding: 10px 24px;
+  align-items: center; gap: 12px; }
+#banner.on { display: flex; }
+.edhead { position: sticky; top: 0; z-index: 5; background: var(--bg); display: flex; align-items: center; gap: 12px;
+  padding: 14px 24px; border-bottom: 1px solid var(--line); }
+.titleinput { font-size: 20px; font-weight: 650; background: transparent; border: 1px solid transparent; padding: 6px 10px; flex: 1; min-width: 0; }
+.titleinput:hover { border-color: var(--line); }
+.titleinput:focus { background: var(--panel); }
+.edactions { display: flex; align-items: center; gap: 8px; flex-shrink: 0; }
+#state { font-size: 12px; color: var(--dim); white-space: nowrap; }
+#state.dirty { color: var(--amber); }
+.where { padding: 10px 24px 0; color: var(--dim); font-size: 12.5px; }
+.edbody { display: grid; grid-template-columns: repeat(auto-fit, minmax(340px, 1fr)); gap: 16px; padding: 16px 24px 40px; max-width: 1150px; }
+section { background: var(--panel); border: 1px solid var(--line); border-radius: 12px; padding: 14px 16px; }
+section.wide { grid-column: 1 / -1; }
+section h3 { margin: 0 0 12px; font-size: 12px; text-transform: uppercase; letter-spacing: .8px; color: var(--dim); font-weight: 600; }
+.grid2 { display: grid; grid-template-columns: 1fr 1fr; gap: 10px 12px; }
+label.f { display: flex; flex-direction: column; gap: 4px; font-size: 12px; color: var(--dim); }
+label.f.full { grid-column: 1 / -1; }
+.withunit { display: flex; align-items: center; gap: 6px; }
+.withunit span { font-size: 12px; color: var(--dim); white-space: nowrap; min-width: 44px; }
+.calc { font-size: 12px; color: var(--dim); }
+.chips { display: flex; flex-wrap: wrap; gap: 6px; margin-bottom: 12px; }
+.chip { padding: 5px 10px; font-size: 12.5px; border-radius: 999px; }
+.chip.sel { border-color: var(--accent); color: var(--accent); }
+.chip.edited::after { content: " •"; color: var(--amber); }
+.none { color: var(--dim); font-size: 13px; padding: 4px 0 10px; }
+.rowbtns { display: flex; gap: 8px; margin-top: 12px; }
+details.all summary { cursor: pointer; color: var(--dim); font-size: 12px; text-transform: uppercase; letter-spacing: .8px; font-weight: 600; }
+details.all .grid2 { margin-top: 12px; }
+.mono { font-family: ui-monospace, monospace; font-size: 12px; }
+
+dialog { background: var(--panel); color: var(--text); border: 1px solid var(--line); border-radius: 14px; padding: 20px 22px; min-width: 360px; max-width: 520px; }
+dialog::backdrop { background: rgba(5, 8, 12, .65); }
+dialog h3 { margin: 0 0 14px; }
+dialog label { display: flex; flex-direction: column; gap: 5px; font-size: 13px; color: var(--dim); margin-bottom: 12px; }
+dialog p { color: var(--dim); margin: 0 0 14px; }
+/* The default (first) button is the one that goes ahead, so Enter does; it is shown last. */
+.dlgbtns { display: flex; flex-direction: row-reverse; justify-content: flex-start; gap: 8px; margin-top: 6px; }
+#toasts { position: fixed; right: 18px; bottom: 18px; display: flex; flex-direction: column; gap: 8px; z-index: 50; max-width: 440px; }
+.toast { background: var(--panel2); border: 1px solid var(--line); border-left: 3px solid var(--ok); border-radius: 8px;
+  padding: 10px 14px; box-shadow: 0 6px 24px rgba(0,0,0,.4); }
+.toast.err { border-left-color: var(--danger); }
+</style>
+</head>
+<body>
+<div id="app">
+  <nav id="rail" aria-label="Sections">
+    <img src="/logo.svg" alt="CAMCarve Vault">
+    <a href="/"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linejoin="round" aria-hidden="true"><path d="M9 2h6v8H9zM9 10l1 2v7l2 3 2-3v-7l1-2M10 15l4-2M10 19l4-2"/></svg>Vault</a>
+    <a href="/vectric" aria-current="page"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linejoin="round" aria-hidden="true"><path d="M4 4h6v6H4zM14 4h6v6h-6zM4 14h6v6H4zM17 14v6M14 17h6"/></svg>Vectric</a>
+  </nav>
+  <aside id="sidebar">
+    <h1>Vectric tools</h1>
+    <div class="filebar">
+      <label>Tool database (.vtdb)<select id="filePick"></select></label>
+      <div id="fileSub" class="sub"></div>
+      <div class="caution">Close Aspire and VCarve before editing: they may save their copy over your changes.</div>
+    </div>
+    <input id="search" type="search" placeholder="Search tools…" aria-label="Search tools" autocomplete="off">
+    <div id="tree" role="tree" aria-label="Tools"></div>
+    <div class="sidefoot">
+      <button id="btnAddTool" class="primary">＋ Tool</button>
+      <button id="btnAddFolder">＋ Folder</button>
+    </div>
+  </aside>
+  <main id="main">
+    <div id="banner"><span id="bannerText"></span><button id="btnReload">Reload</button></div>
+    <div id="view"></div>
+  </main>
+</div>
+
+<dialog id="dlg"><form method="dialog" id="dlgForm"></form></dialog>
+<div id="toasts" aria-live="polite"></div>
+
+<script>
+"use strict";
+const $ = (s, el = document) => el.querySelector(s);
+const enc = encodeURIComponent;
+const esc = (s) => String(s ?? "").replace(/[&<>"']/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[c]));
+
+// Vectric's codes.
+const TYPES = [[0, "Ball Nose"], [1, "End Mill"], [2, "Radiused End Mill"], [3, "V-Bit"], [4, "Engraving"],
+  [5, "Tapered Ball Nose"], [6, "Drill"], [8, "Form Tool"], [9, "Diamond Drag"]];
+const typeName = (c) => (TYPES.find((t) => t[0] === c) || [c, `Type ${c}`])[1];
+const LENGTH = [[0, "mm"], [1, "inches"]];
+const RATE = [[0, "mm/sec"], [1, "mm/min"], [2, "m/min"], [3, "inches/sec"], [4, "inches/min"], [5, "feet/min"]];
+const lengthName = (c) => (LENGTH.find((t) => t[0] === c) || [c, "?"])[1];
+const rateName = (c) => (RATE.find((t) => t[0] === c) || [c, "?"])[1];
+// A rate code's length per minute, in mm.
+const RATE_MM_PER_MIN = { 0: 60, 1: 1, 2: 1000, 3: 25.4 * 60, 4: 25.4, 5: 304.8 };
+const MM = (units) => (units === 1 ? 25.4 : 1);
+
+// The geometry fields each tool type shows, as Vectric's own form does; every column is in "All fields".
+const GEO = {
+  0: ["diameter", "num_flutes", "flute_length"],
+  1: ["diameter", "num_flutes", "flute_length"],
+  2: ["diameter", "tip_radius", "num_flutes", "flute_length"],
+  3: ["diameter", "included_angle", "flat_diameter", "num_flutes"],
+  4: ["diameter", "included_angle", "flat_diameter", "num_flutes"],
+  // Vectric keeps a tapered ball nose's included angle and shows half of it, the side angle.
+  5: ["diameter", "side_angle", "tip_radius", "num_flutes", "flute_length"],
+  6: ["diameter", "included_angle", "num_flutes"],
+  8: ["diameter", "num_flutes"],
+  9: ["included_angle"],
+};
+const LABEL = { diameter: "Diameter (D)", included_angle: "Angle", side_angle: "Side Angle (A)", flat_diameter: "Flat diameter",
+  tip_radius: "Tip Radius (R)", num_flutes: "No. Flutes", flute_length: "Flute length", stepdown: "Pass depth", stepover: "Stepover", clear_stepover: "Clearance stepover",
+  spindle_speed: "Spindle speed", feed_rate: "Feed rate", plunge_rate: "Plunge rate", tool_number: "Tool number", notes: "Notes" };
+const LENGTHY = new Set(["diameter", "flat_diameter", "tip_radius", "flute_length"]);
+
+let files = [];
+let fileName = localStorage.getItem("vtdb.file") || null;
+let db = null;          // the whole database: outline, machines, materials, columns
+let tag = null;         // its version, sent with every change
+let sel = null;         // {kind: "tool"|"folder", id}
+let tool = null;        // the selected tool in full
+let cutSel = null;      // the selected cutting row's entity id
+let edits = { geometry: {}, entry: {}, cutting: {} }; // column -> text, per table (cutting: per row id)
+let open = new Set();   // expanded folder ids
+
+// ------------------------------------------------------------------ api ----
+async function api(method, url, body) {
+  const headers = {};
+  if (body !== undefined) headers["Content-Type"] = "application/json";
+  if (tag && method !== "GET") headers["If-Match"] = `"${tag}"`;
+  const res = await fetch(url, { method, headers, body: body !== undefined ? JSON.stringify(body) : undefined });
+  let data = {};
+  try { data = await res.json(); } catch { /* empty */ }
+  if (!res.ok) {
+    const err = new Error(data.error || `${method} ${url} failed (${res.status})`);
+    err.status = res.status;
+    throw err;
+  }
+  return data;
+}
+const fileUrl = () => `/api/vtdb/${enc(fileName)}`;
+
+/// A change: on success the new version is kept, the backup (if one was made) is reported, and
+/// the database is read again. On a conflict nothing was saved and the page offers to reload.
+async function change(action, body, doneMsg) {
+  try {
+    const r = await api("POST", `${fileUrl()}/${action}`, body);
+    tag = r.tag;
+    if (r.backup) toast(`Backed up to ${r.backup} first`);
+    if (doneMsg) toast(doneMsg);
+    return r;
+  } catch (e) {
+    if (e.status === 409) showBanner(e.message);
+    toast(e.message, true);
+    throw e;
+  }
+}
+
+function toast(msg, isErr) {
+  const t = document.createElement("div");
+  t.className = "toast" + (isErr ? " err" : "");
+  t.textContent = msg;
+  $("#toasts").appendChild(t);
+  setTimeout(() => t.remove(), isErr ? 9000 : 4000);
+}
+function showBanner(msg) { $("#bannerText").textContent = msg; $("#banner").classList.add("on"); }
+$("#btnReload").onclick = async () => { $("#banner").classList.remove("on"); edits = { geometry: {}, entry: {}, cutting: {} }; await loadFile(); };
+
+// ---------------------------------------------------------------- files ----
+async function loadFiles() {
+  files = (await api("GET", "/api/vtdb")).files;
+  const pick = $("#filePick");
+  pick.innerHTML = files.map((f) => `<option value="${esc(f.name)}">${esc(f.name)}${f.ok ? "" : " (can't be read)"}</option>`).join("");
+  if (!files.some((f) => f.name === fileName)) fileName = files[0]?.name || null;
+  pick.value = fileName || "";
+  pick.disabled = files.length === 0;
+  await loadFile();
+}
+$("#filePick").onchange = async (e) => {
+  if (!leaveOk()) { e.target.value = fileName; return; }
+  fileName = e.target.value;
+  localStorage.setItem("vtdb.file", fileName);
+  sel = null;
+  await loadFile();
+};
+
+async function loadFile() {
+  db = null; tag = null; tool = null;
+  edits = { geometry: {}, entry: {}, cutting: {} };
+  if (!fileName) { renderAll(); return; }
+  const f = files.find((x) => x.name === fileName);
+  if (f && !f.ok) { renderAll(f.error); return; }
+  try {
+    db = await api("GET", fileUrl());
+    tag = db.tag;
+    open = new Set(JSON.parse(localStorage.getItem(`vtdb.open.${fileName}`) || "null") || db.outline.filter((l) => l.kind === "folder").map((l) => l.id));
+    if (sel?.kind === "tool") await loadTool(sel.id); else renderAll();
+  } catch (e) { renderAll(e.message); }
+}
+/// Read the database again after a change, keeping what is selected when it is still there.
+async function refresh(select) {
+  db = await api("GET", fileUrl());
+  tag = db.tag;
+  edits = { geometry: {}, entry: {}, cutting: {} };
+  if (select !== undefined) sel = select;
+  if (sel?.kind === "tool" && !db.outline.some((l) => l.kind === "tool" && l.geometry === sel.id)) sel = null;
+  if (sel?.kind === "folder" && !db.outline.some((l) => l.kind === "folder" && l.id === sel.id)) sel = null;
+  if (sel?.kind === "tool") await loadTool(sel.id); else { tool = null; renderAll(); }
+}
+async function loadTool(id) {
+  try {
+    tool = await api("GET", `${fileUrl()}/tool/${enc(id)}`);
+  } catch (e) {
+    sel = null; tool = null; renderAll(); toast(e.message, true); return;
+  }
+  if (!tool.cutting.some((c) => c.entity === cutSel)) cutSel = tool.cutting[0]?.entity || null;
+  renderAll();
+}
+
+// ----------------------------------------------------------------- tree ----
+/// The outline as a tree: each folder's children, in order; tools outside the tree at the top.
+function treeOf() {
+  const root = { id: null, children: [] };
+  const stack = [root];
+  for (const l of db.outline) {
+    const depth = l.kind === "folder" ? l.path.length : (l.entry ? l.path.length : 0);
+    const parent = stack[Math.min(depth, stack.length - 1)];
+    if (l.kind === "folder") {
+      const node = { ...l, children: [] };
+      parent.children.push(node);
+      stack.length = depth + 1;
+      stack[depth + 1] = node;
+    } else {
+      parent.children.push(l);
+    }
+  }
+  return root;
+}
+const saveOpen = () => localStorage.setItem(`vtdb.open.${fileName}`, JSON.stringify([...open]));
+
+function renderTree() {
+  const el = $("#tree");
+  if (!db) { el.innerHTML = ""; return; }
+  const q = $("#search").value.trim().toLowerCase();
+  const out = [];
+  const walk = (node, depth) => {
+    for (const c of node.children) {
+      if (c.kind === "folder") {
+        const mark = out.length;
+        const isOpen = q ? true : open.has(c.id);
+        if (isOpen) walk(c, depth + 1);
+        const inner = out.splice(mark);
+        if (q && inner.length === 0) continue;
+        const s = sel?.kind === "folder" && sel.id === c.id;
+        out.push(`<button class="node folder${s ? " sel" : ""}" role="treeitem" aria-expanded="${isOpen}" data-folder="${esc(c.id)}" style="padding-left:${10 + depth * 16}px">` +
+          `<span class="tw" data-toggle="${esc(c.id)}">${isOpen ? "▾" : "▸"}</span><span class="nm">${esc(c.name || "(unnamed)")}</span></button>`);
+        out.push(...inner);
+      } else {
+        if (q && !c.name.toLowerCase().includes(q)) continue;
+        const s = sel?.kind === "tool" && sel.id === c.geometry;
+        out.push(`<button class="node tool${s ? " sel" : ""}${c.entry ? "" : " loose"}" role="treeitem" data-tool="${esc(c.geometry)}" title="${esc(c.name)}" style="padding-left:${30 + depth * 16}px">` +
+          `<span class="nm">${esc(c.name || "(unnamed)")}</span><span class="ty">${esc(typeName(c.tool_type))}</span></button>`);
+      }
+    }
+  };
+  walk(treeOf(), 0);
+  el.innerHTML = out.join("") || `<div class="center" style="height:auto">${q ? "No tool matches." : "No tools yet."}</div>`;
+}
+$("#search").oninput = renderTree;
+$("#tree").onclick = async (e) => {
+  const t = e.target.closest("[data-toggle]");
+  if (t) {
+    const id = t.dataset.toggle;
+    if (open.has(id)) open.delete(id); else open.add(id);
+    saveOpen();
+    renderTree();
+    return;
+  }
+  const b = e.target.closest(".node");
+  if (!b || !leaveOk()) return;
+  edits = { geometry: {}, entry: {}, cutting: {} };
+  if (b.dataset.folder) { sel = { kind: "folder", id: b.dataset.folder }; tool = null; renderAll(); }
+  else { sel = { kind: "tool", id: b.dataset.tool }; await loadTool(sel.id); }
+};
+
+// --------------------------------------------------------------- editor ----
+const dirty = () => Object.keys(edits.geometry).length + Object.keys(edits.entry).length +
+  Object.values(edits.cutting).reduce((n, r) => n + Object.keys(r).length, 0) > 0;
+function leaveOk() { return !dirty() || confirm("You have unsaved changes to this tool. Leave them?"); }
+window.addEventListener("beforeunload", (e) => { if (dirty()) e.preventDefault(); });
+
+const cellText = (v) => (v === null || v === undefined ? "" : typeof v === "object" ? `<${v.blob_bytes} bytes>` : String(v));
+const colMeta = (table, name) => db.columns[table].find((c) => c.name === name);
+const has = (table, name) => !!colMeta(table, name);
+const cutRow = () => tool?.cutting.find((c) => c.entity === cutSel) || null;
+const rowId = (c) => c?.data.id;
+
+/// The value shown for a column: the edit when there is one, else the stored value.
+function shown(table, name, row) {
+  const e = table === "cutting" ? edits.cutting[rowId(row)] || {} : edits[table];
+  if (name in e) return e[name];
+  const src = table === "geometry" ? tool.geometry : table === "entry" ? entryRow() : row.data;
+  return cellText(src?.[name]);
+}
+function entryRow() {
+  const l = db.outline.find((x) => x.kind === "tool" && x.geometry === tool.tool.geometry);
+  return l?.entry ? { name: l.name === tool.geometry.name_format ? null : l.name } : null;
+}
+function setEdit(table, name, value, row) {
+  const e = table === "cutting" ? (edits.cutting[rowId(row)] ||= {}) : edits[table];
+  const src = table === "geometry" ? tool.geometry : table === "entry" ? entryRow() : row.data;
+  if (value === cellText(src?.[name])) delete e[name]; else e[name] = value;
+  updateState();
+}
+function updateState() {
+  const s = $("#state");
+  if (!s) return;
+  const d = dirty();
+  s.textContent = d ? "Unsaved changes" : "Saved";
+  s.className = d ? "dirty" : "";
+  $("#btnSave").disabled = !d;
+  $("#btnRevert").disabled = !d;
+  for (const c of document.querySelectorAll(".chip[data-entity]")) {
+    const row = tool.cutting.find((r) => r.entity === c.dataset.entity);
+    c.classList.toggle("edited", Object.keys(edits.cutting[rowId(row)] || {}).length > 0);
+  }
+  renderCalcs();
+}
+
+/// An input for one column: typed by the column, marked while changed.
+function field(table, name, { row, unit, label, full, options } = {}) {
+  const m = colMeta(table, name);
+  if (!m) return "";
+  const v = shown(table, name, row);
+  const changed = (table === "cutting" ? edits.cutting[rowId(row)] || {} : edits[table])[name] !== undefined;
+  const attrs = `data-table="${table}" data-col="${esc(name)}"${row ? ` data-row="${esc(rowId(row))}"` : ""} class="${changed ? "changed" : ""}"`;
+  let input;
+  if (options) {
+    input = `<select ${attrs}>${v === "" ? `<option value=""></option>` : ""}${options.map(([c, n]) => `<option value="${c}"${String(c) === v ? " selected" : ""}>${esc(n)}</option>`).join("")}</select>`;
+  } else if (!m.editable) {
+    input = `<input value="${esc(v)}" readonly title="${m.kind === "blob" ? "binary data: edit it in Vectric" : "ids and links between rows aren't edited here"}">`;
+  } else if (name === "notes") {
+    input = `<textarea rows="3" ${attrs}>${esc(v)}</textarea>`;
+  } else {
+    const num = m.kind === "int" || m.kind === "real";
+    input = `<input ${attrs} value="${esc(v)}"${num ? ` inputmode="decimal"` : ""}${m.not_null ? " required" : ""}>`;
+  }
+  const inner = unit ? `<div class="withunit">${input}<span>${esc(unit)}</span></div>` : input;
+  return `<label class="f${full ? " full" : ""}">${esc(label || LABEL[name] || name)}${inner}</label>`;
+}
+
+/// The file and selection live in the address (#file=NAME&tool=ID, or &folder=ID), so a reload
+/// or a bookmark comes back to the same place.
+function saveHash() {
+  const p = new URLSearchParams();
+  if (fileName) p.set("file", fileName);
+  if (sel) p.set(sel.kind, sel.id);
+  const h = p.toString() ? `#${p}` : "";
+  if (location.hash !== h) history.replaceState(null, "", h || location.pathname);
+}
+function readHash() {
+  const p = new URLSearchParams(location.hash.slice(1));
+  let s = null;
+  for (const kind of ["tool", "folder"]) if (p.get(kind)) s = { kind, id: p.get(kind) };
+  return { file: p.get("file"), sel: s };
+}
+// An address changed by hand (or a bookmark opened in this tab) moves the page there.
+window.addEventListener("hashchange", async () => {
+  const want = readHash();
+  const same = (want.file || fileName) === fileName && JSON.stringify(want.sel) === JSON.stringify(sel);
+  if (same) return;
+  if (!leaveOk()) { saveHash(); return; }
+  edits = { geometry: {}, entry: {}, cutting: {} };
+  sel = want.sel;
+  if (want.file && want.file !== fileName) {
+    fileName = want.file;
+    $("#filePick").value = fileName;
+    await loadFile();
+  } else if (sel?.kind === "tool") await loadTool(sel.id);
+  else { tool = null; renderAll(); }
+});
+
+function renderAll(error) {
+  saveHash();
+  renderTree();
+  const f = files.find((x) => x.name === fileName);
+  $("#fileSub").textContent = db ? `${db.outline.filter((l) => l.kind === "tool").length} tools · ${db.machines.length} machine(s) · ${db.materials.length} material(s)` +
+    (db.schema_version ? ` · Vectric schema ${db.schema_version}` : "") : "";
+  $("#btnAddTool").disabled = $("#btnAddFolder").disabled = !db;
+  const v = $("#view");
+  if (!fileName) {
+    v.innerHTML = `<div class="center"><h2>No Vectric tool databases here</h2><p>Put a <code>.vtdb</code> in this folder (for example a copy of Aspire's or VCarve's tool database), then reload.</p></div>`;
+    return;
+  }
+  if (error || (f && !f.ok)) {
+    v.innerHTML = `<div class="center"><h2>${esc(fileName)} can't be opened</h2><p>${esc(error || f.error)}</p></div>`;
+    return;
+  }
+  if (!db) { v.innerHTML = ""; return; }
+  if (sel?.kind === "folder") return renderFolder();
+  if (sel?.kind === "tool" && tool) return renderTool();
+  v.innerHTML = `<div class="center"><h2>${esc(fileName)}</h2><p>Pick a tool or a folder on the left.</p></div>`;
+}
+
+function renderFolder() {
+  const l = db.outline.find((x) => x.kind === "folder" && x.id === sel.id);
+  const node = (function find(n) { for (const c of n.children || []) { if (c.kind === "folder" && c.id === sel.id) return c; const r = find(c); if (r) return r; } return null; })(treeOf());
+  const count = node ? node.children.length : 0;
+  $("#view").innerHTML = `
+    <div class="edhead">
+      <input class="titleinput" id="folderName" value="${esc(l.name)}" aria-label="Folder name">
+      <div class="edactions">
+        <button id="btnRenameFolder" disabled>Rename</button>
+        <button id="btnRemoveFolder" class="danger" ${count ? `disabled title="Only an empty folder can be removed"` : ""}>Remove folder</button>
+      </div>
+    </div>
+    <div class="where">Folder in ${esc(l.path.join(" / ") || "the top")}</div>
+    <div class="edbody"><section class="wide"><h3>In this folder</h3>
+      <p class="none">${count ? `${count} ${count === 1 ? "entry" : "entries"}.` : "Empty."} Add a tool or a folder here with the buttons below the tree, while this folder is selected.</p>
+    </section></div>`;
+  const inp = $("#folderName");
+  inp.oninput = () => { $("#btnRenameFolder").disabled = !inp.value.trim() || inp.value.trim() === l.name; };
+  $("#btnRenameFolder").onclick = async () => {
+    await change("set", { table: "entry", id: sel.id, changes: { name: inp.value.trim() } }, "Folder renamed");
+    await refresh();
+  };
+  $("#btnRemoveFolder").onclick = async () => {
+    if (!confirm(`Remove the empty folder "${l.name}"?`)) return;
+    await change("remove-folder", { id: sel.id }, "Folder removed");
+    await refresh(null);
+  };
+}
+
+function renderTool() {
+  const g = tool.geometry;
+  const type = Number(shown("geometry", "tool_type"));
+  const units = Number(shown("geometry", "units"));
+  const lu = lengthName(units);
+  const geoFields = (GEO[type] || ["diameter", "num_flutes"]).map((n) => n === "side_angle" ? sideAngleField() :
+    field("geometry", n, { unit: n === "included_angle" ? "°" : n === "num_flutes" ? "" : LENGTHY.has(n) ? lu : "" })).join("");
+  const row = cutRow();
+  const chips = tool.cutting.map((c) => `<button class="chip${c.entity === cutSel ? " sel" : ""}" data-entity="${esc(c.entity)}">${esc(c.material?.name || "Any material")} · ${esc(c.machine?.name || "any machine")}</button>`).join("");
+  const entry = entryRow();
+  $("#view").innerHTML = `
+    <div class="edhead">
+      <input class="titleinput" data-table="${entry?.name ? "entry" : "geometry"}" data-col="${entry?.name ? "name" : "name_format"}" value="${esc(entry?.name ? shown("entry", "name") : shown("geometry", "name_format"))}" aria-label="Tool name">
+      <div class="edactions">
+        <span id="state"></span>
+        <button id="btnRevert">Revert</button>
+        <button id="btnSave" class="primary">Save</button>
+        <button id="btnCopy">Copy…</button>
+        <button id="btnRemove" class="danger">Remove…</button>
+      </div>
+    </div>
+    <div class="where">${esc([...tool.tool.path].join(" / ") || "Not in a folder")} · <span class="mono">${esc(tool.tool.geometry)}</span></div>
+    <div class="edbody">
+      <section>
+        <h3>Tool</h3>
+        <div class="grid2">
+          ${field("geometry", "tool_type", { label: "Tool type", options: TYPES })}
+          ${field("geometry", "units", { label: "Units", options: LENGTH })}
+          ${field("geometry", "notes", { full: true })}
+        </div>
+      </section>
+      <section>
+        <h3>Geometry</h3>
+        <div class="grid2">${geoFields}</div>
+        ${type === 8 ? `<p class="calc">A form tool's profile is edited in Vectric.</p>` : ""}
+      </section>
+      <section class="wide">
+        <h3>Cutting data</h3>
+        ${tool.cutting.length ? `<div class="chips" role="tablist">${chips}</div>` : `<p class="none">No cutting data yet: add a row for a material, or for any material (the machine-wide row, where Vectric keeps the tool number).</p>`}
+        ${row ? cuttingForm(row) : ""}
+        <div class="rowbtns">
+          <button id="btnAddCut">＋ Add cutting data…</button>
+          ${row ? `<button id="btnRemoveCut" class="danger">Remove this row</button>` : ""}
+        </div>
+      </section>
+      <section class="wide">
+        <details class="all"><summary>All fields</summary>
+          <p class="calc">Every column Vectric keeps for this tool, by its column name, as stored (a tapered ball nose's included_angle is twice its side angle).</p>
+          <h3 style="margin-top:14px">Geometry</h3>
+          <div class="grid2">${db.columns.geometry.map((c) => field("geometry", c.name, { label: c.name })).join("")}</div>
+          ${row ? `<h3 style="margin-top:18px">Cutting data: ${esc(row.material?.name || "any material")} on ${esc(row.machine?.name || "any machine")}</h3>
+          <div class="grid2">${db.columns.cutting.map((c) => field("cutting", c.name, { row, label: c.name })).join("")}</div>` : ""}
+        </details>
+      </section>
+    </div>`;
+  updateState();
+}
+
+function cuttingForm(row) {
+  const lu = lengthName(Number(shown("cutting", "length_units", row)));
+  const ru = rateName(Number(shown("cutting", "rate_units", row)));
+  return `<div class="grid2">
+    ${field("cutting", "length_units", { row, label: "Length units", options: LENGTH })}
+    ${field("cutting", "rate_units", { row, label: "Feed units", options: RATE })}
+    ${field("cutting", "stepdown", { row, unit: lu })}
+    ${stepField("stepover", row, lu)}
+    ${stepField("clear_stepover", row, lu)}
+    ${field("cutting", "spindle_speed", { row, unit: "r.p.m." })}
+    ${field("cutting", "feed_rate", { row, unit: ru })}
+    ${field("cutting", "plunge_rate", { row, unit: ru })}
+    <label class="f">Chip load<div class="withunit"><input id="chipLoad" readonly><span id="chipUnit"></span></div></label>
+    ${field("cutting", "tool_number", { row })}
+    ${field("cutting", "notes", { row, full: true })}
+  </div>`;
+}
+
+/// A side angle: half the included angle Vectric keeps. Typing one sets the included angle.
+function sideAngleField() {
+  if (!has("geometry", "included_angle")) return "";
+  const changed = edits.geometry.included_angle !== undefined;
+  return `<label class="f">${esc(LABEL.side_angle)}<div class="withunit"><input data-half="included_angle" inputmode="decimal" class="${changed ? "changed" : ""}"><span>°</span></div></label>`;
+}
+
+/// A stepover: a length, and beside it the same as a percentage of the tool's diameter. Typing
+/// either sets the length, which is what Vectric keeps.
+function stepField(name, row, lu) {
+  if (!has("cutting", name)) return "";
+  const changed = (edits.cutting[rowId(row)] || {})[name] !== undefined;
+  return `<label class="f">${esc(LABEL[name])}<div class="withunit">` +
+    `<input data-table="cutting" data-col="${name}" data-row="${esc(rowId(row))}" value="${esc(shown("cutting", name, row))}" inputmode="decimal" class="${changed ? "changed" : ""}">` +
+    `<span>${esc(lu)}</span><input data-pct="${name}" inputmode="decimal" style="max-width:80px" aria-label="${esc(LABEL[name])} as a percentage of the diameter"><span>%</span></div></label>`;
+}
+
+/// Figures worked out from others, as Aspire shows them: each stepover as a share of the
+/// diameter, and the chip load (feed per tooth).
+function renderCalcs() {
+  for (const h of document.querySelectorAll("[data-half]")) {
+    if (document.activeElement === h) continue;
+    const v = shown("geometry", h.dataset.half);
+    h.value = v === "" ? "" : String(+(Number(v) / 2).toPrecision(10));
+    h.classList.toggle("changed", edits.geometry[h.dataset.half] !== undefined);
+  }
+  const row = cutRow();
+  if (!row || !$("#chipLoad")) return;
+  const num = (s) => (s === "" ? NaN : Number(s));
+  const dia = num(shown("geometry", "diameter")) * MM(Number(shown("geometry", "units")));
+  const lunit = Number(shown("cutting", "length_units", row));
+  for (const pct of document.querySelectorAll("[data-pct]")) {
+    if (document.activeElement === pct) continue;
+    const so = num(shown("cutting", pct.dataset.pct, row)) * MM(lunit);
+    pct.value = isFinite(dia) && dia > 0 && isFinite(so) ? +(so / dia * 100).toFixed(1) : "";
+  }
+  const feed = num(shown("cutting", "feed_rate", row)) * (RATE_MM_PER_MIN[Number(shown("cutting", "rate_units", row))] ?? NaN);
+  const rpm = num(shown("cutting", "spindle_speed", row));
+  const flutes = num(shown("geometry", "num_flutes"));
+  const chip = feed / (rpm * flutes) / MM(lunit);
+  $("#chipLoad").value = isFinite(chip) && chip > 0 ? +chip.toPrecision(3) : "";
+  $("#chipUnit").textContent = lengthName(lunit);
+}
+
+$("#view").addEventListener("input", (e) => {
+  const t = e.target;
+  if (t.dataset.half) {
+    const name = t.dataset.half;
+    const v = t.value.trim() === "" ? "" : isFinite(Number(t.value)) ? String(+(Number(t.value) * 2).toPrecision(10)) : t.value;
+    setEdit("geometry", name, v);
+    t.classList.toggle("changed", edits.geometry[name] !== undefined);
+    for (const raw of document.querySelectorAll(`[data-table="geometry"][data-col="${name}"]`)) {
+      raw.value = v;
+      raw.classList.toggle("changed", edits.geometry[name] !== undefined);
+    }
+    return;
+  }
+  if (t.dataset.pct) {
+    const name = t.dataset.pct;
+    const row = cutRow();
+    const dia = Number(shown("geometry", "diameter")) * MM(Number(shown("geometry", "units")));
+    const lunit = Number(shown("cutting", "length_units", row));
+    if (t.value !== "" && isFinite(Number(t.value)) && dia > 0) {
+      const v = String(+(Number(t.value) / 100 * dia / MM(lunit)).toPrecision(6));
+      setEdit("cutting", name, v, row);
+      // The length, in the form and in All fields.
+      for (const so of document.querySelectorAll(`[data-table="cutting"][data-col="${name}"][data-row]`)) {
+        so.value = v;
+        so.classList.toggle("changed", (edits.cutting[rowId(row)] || {})[name] !== undefined);
+      }
+    }
+    return;
+  }
+  if (!t.dataset.col) return;
+  const row = t.dataset.row ? tool.cutting.find((c) => rowId(c) === t.dataset.row) : undefined;
+  setEdit(t.dataset.table, t.dataset.col, t.value, row);
+  // The same column may be in the main form and in All fields: keep the two alike.
+  for (const twin of document.querySelectorAll(`[data-table="${t.dataset.table}"][data-col="${t.dataset.col}"]`)) {
+    if (twin !== t && (twin.dataset.row || "") === (t.dataset.row || "")) { twin.value = t.value; twin.className = t.className; }
+  }
+  t.classList.toggle("changed", (t.dataset.table === "cutting" ? edits.cutting[t.dataset.row] || {} : edits[t.dataset.table])[t.dataset.col] !== undefined);
+  // Fields that change which other fields show, or their units: draw the form again.
+  if (["tool_type", "units", "length_units", "rate_units"].includes(t.dataset.col)) renderTool();
+});
+
+$("#view").addEventListener("click", async (e) => {
+  const chip = e.target.closest(".chip[data-entity]");
+  if (chip) { cutSel = chip.dataset.entity; renderTool(); return; }
+  const id = e.target.id;
+  if (id === "btnRevert") { edits = { geometry: {}, entry: {}, cutting: {} }; renderTool(); }
+  else if (id === "btnSave") await save();
+  else if (id === "btnCopy") await copyTool();
+  else if (id === "btnRemove") await removeTool();
+  else if (id === "btnAddCut") await addCutting();
+  else if (id === "btnRemoveCut") await removeCutting();
+});
+
+async function save() {
+  const sets = [];
+  if (Object.keys(edits.geometry).length) sets.push({ table: "geometry", id: tool.tool.geometry, changes: edits.geometry });
+  if (Object.keys(edits.entry).length) sets.push({ table: "entry", id: tool.tool.entry, changes: edits.entry });
+  for (const [id, changes] of Object.entries(edits.cutting)) if (Object.keys(changes).length) sets.push({ table: "cutting", id, changes });
+  if (!sets.length) return;
+  try {
+    const r = await change("save", { sets }, null);
+    toast(r.changed === 1 ? "Saved 1 change" : `Saved ${r.changed} changes`);
+    await refresh();
+  } catch { /* reported */ }
+}
+
+// -------------------------------------------------------------- dialogs ----
+/// A small form in the dialog: resolves to its values, or null when cancelled.
+function ask(title, html, okLabel, intro) {
+  const form = $("#dlgForm");
+  form.innerHTML = `<h3>${esc(title)}</h3>${intro ? `<p>${intro}</p>` : ""}${html}
+    <div class="dlgbtns"><button value="ok" class="primary">${esc(okLabel)}</button><button value="cancel" formnovalidate>Cancel</button></div>`;
+  const dlg = $("#dlg");
+  return new Promise((resolve) => {
+    dlg.onclose = () => resolve(dlg.returnValue === "ok" ? Object.fromEntries(new FormData(form)) : null);
+    dlg.returnValue = "";
+    dlg.showModal();
+    form.querySelector("input, select")?.focus();
+  });
+}
+const opts = (list, v) => list.map(([c, n]) => `<option value="${esc(c)}"${String(c) === String(v) ? " selected" : ""}>${esc(n)}</option>`).join("");
+
+/// The folder new things go in: the selected folder, or the selected tool's.
+function targetFolder() {
+  if (sel?.kind === "folder") return sel.id;
+  if (sel?.kind !== "tool") return null;
+  let found = null;
+  const walk = (n) => (n.children || []).some((c) => {
+    if (c.kind === "tool" && c.geometry === sel.id) { found = n.id; return true; }
+    return c.kind === "folder" && walk(c);
+  });
+  walk(treeOf());
+  return found;
+}
+const folderPath = (id) => { const l = db.outline.find((x) => x.kind === "folder" && x.id === id); return l ? [...l.path, l.name].join(" / ") : "the top"; };
+
+$("#btnAddFolder").onclick = async () => {
+  if (!leaveOk()) return;
+  const parent = targetFolder();
+  const v = await ask("New folder", `<label>Name<input name="name" required></label>`, "Add folder", `In ${esc(folderPath(parent))}.`);
+  if (!v) return;
+  try {
+    const r = await change("add-folder", { parent, name: v.name }, `Added the folder "${v.name}"`);
+    open.add(r.id); if (parent) open.add(parent); saveOpen();
+    await refresh({ kind: "folder", id: r.id });
+  } catch { /* reported */ }
+};
+
+$("#btnAddTool").onclick = async () => {
+  if (!leaveOk()) return;
+  const folder = targetFolder();
+  const v = await ask("New tool", `
+    <label>Name<input name="name_format" required></label>
+    <label>Tool type<select name="tool_type">${opts(TYPES, 1)}</select></label>
+    <label>Units<select name="units">${opts(LENGTH, 1)}</select></label>
+    <label>Diameter<input name="diameter" inputmode="decimal" required></label>
+    <label>Flutes<input name="num_flutes" inputmode="numeric" value="2"></label>`, "Add tool", `In ${esc(folderPath(folder))}. More fields can be set once it is added.`);
+  if (!v) return;
+  try {
+    const r = await change("add", { folder, changes: v }, `Added "${v.name_format}": it has no cutting data yet; add some below`);
+    if (folder) { open.add(folder); saveOpen(); }
+    await refresh({ kind: "tool", id: r.id });
+  } catch { /* reported */ }
+};
+
+async function copyTool() {
+  if (!leaveOk()) return;
+  const name = tool.tool.name;
+  const v = await ask("Copy tool", `<label>Name of the copy<input name="name" value="${esc(name)}"></label>`, "Copy",
+    `The copy gets all ${tool.cutting.length} cutting ${tool.cutting.length === 1 ? "row" : "rows"} and lands just after the original.`);
+  if (!v) return;
+  try {
+    const body = { id: tool.tool.geometry };
+    if (v.name.trim() && v.name.trim() !== name) body.name = v.name.trim();
+    const r = await change("copy", body, `Copied "${name}"`);
+    await refresh({ kind: "tool", id: r.id });
+  } catch { /* reported */ }
+}
+
+async function removeTool() {
+  const n = tool.cutting.length;
+  if (!confirm(`Remove "${tool.tool.name}"${n ? ` and its ${n} cutting ${n === 1 ? "row" : "rows"}` : ""}?\n\nThe first change of the day backs the file up beside it.`)) return;
+  try {
+    await change("remove", { id: tool.tool.geometry }, `Removed "${tool.tool.name}"`);
+    await refresh(null);
+  } catch { /* reported */ }
+}
+
+async function addCutting() {
+  if (!leaveOk()) return;
+  if (!db.machines.length) { toast("This database has no machines; add one in Vectric first", true); return; }
+  const machines = db.machines.map((m) => [m.id, m.name]);
+  const materials = [["", "Any material (the machine-wide row)"], ...db.materials.map((m) => [m.id, m.name])];
+  const sources = [["__empty", `Empty, in the tool's units`], ...tool.cutting.map((c) => [c.entity, `A copy of ${c.material?.name || "any material"} on ${c.machine?.name || "any machine"}`])];
+  const v = await ask("Add cutting data", `
+    <label>Machine<select name="machine">${opts(machines, cutRow()?.machine?.id || machines[0][0])}</select></label>
+    <label>Material<select name="material">${opts(materials, "")}</select></label>
+    <label>Start from<select name="from">${opts(sources, tool.cutting.length ? sources[1][0] : "__empty")}</select></label>`, "Add");
+  if (!v) return;
+  const body = { id: tool.tool.geometry, machine: v.machine, material: v.material || null };
+  if (v.from !== "__empty") body.from_row = v.from;
+  const matName = v.material ? db.materials.find((m) => m.id === v.material).name : "any material";
+  try {
+    await change("add-cutting", body, `Added cutting data for ${matName}`);
+    await refresh();
+    const added = tool.cutting.find((c) => (c.material?.id || "") === v.material && c.machine?.id === v.machine);
+    if (added) { cutSel = added.entity; renderTool(); }
+  } catch { /* reported */ }
+}
+
+async function removeCutting() {
+  const row = cutRow();
+  const what = `${row.material?.name || "any material"} on ${row.machine?.name || "any machine"}`;
+  if (!confirm(`Remove the cutting data for ${what}?`)) return;
+  try {
+    await change("remove-cutting", { entity: row.entity }, `Removed the cutting data for ${what}`);
+    cutSel = null;
+    await refresh();
+  } catch { /* reported */ }
+}
+
+document.addEventListener("keydown", (e) => {
+  if ((e.metaKey || e.ctrlKey) && e.key === "s" && sel?.kind === "tool") { e.preventDefault(); if (dirty()) save(); }
+});
+
+{
+  const start = readHash();
+  if (start.file) fileName = start.file;
+  sel = start.sel;
+}
+loadFiles().catch((e) => toast(e.message, true));
+</script>
+</body>
+</html>

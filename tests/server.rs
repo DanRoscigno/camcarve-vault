@@ -1328,3 +1328,114 @@ fn a_new_database_has_an_id_a_machine_links_to_it_by() {
     assert_eq!(mill["library_id"], get_json(port, "/api/db/renamed")["id"]);
     let _ = std::fs::remove_dir_all(dir);
 }
+
+/// A request with headers of its own (If-Match, Origin).
+fn req_with(port: u16, method: &str, path: &str, headers: &str, body: &str) -> (u16, serde_json::Value) {
+    use std::net::TcpStream;
+    let mut s = TcpStream::connect(("127.0.0.1", port)).expect("connect");
+    let msg = format!(
+        "{method} {path} HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n{headers}Content-Type: application/json\r\nContent-Length: {}\r\n\r\n{body}",
+        body.len()
+    );
+    s.write_all(msg.as_bytes()).expect("write");
+    let mut out = String::new();
+    s.read_to_string(&mut out).expect("read");
+    let (head, body) = out.split_once("\r\n\r\n").unwrap_or((&out, ""));
+    let status = head.split_whitespace().nth(1).and_then(|s| s.parse().ok()).unwrap_or(0);
+    (status, serde_json::from_str(body).unwrap_or(serde_json::Value::Null))
+}
+
+/// A folder holding a Vectric 12 database built from the test schema, named Tools.vtdb.
+fn vtdb_folder(tag: &str) -> PathBuf {
+    let dir = temp_dir(tag);
+    let conn = rusqlite::Connection::open(dir.join("Tools.vtdb")).expect("open");
+    conn.pragma_update(None, "journal_mode", "wal").expect("wal");
+    conn.execute_batch(include_str!("data/vectric-v12.sql")).expect("schema");
+    dir
+}
+
+#[test]
+fn vectric_page_and_api() {
+    let dir = vtdb_folder("vtdb");
+    std::fs::write(dir.join("broken.vtdb"), b"not a database at all, just bytes").unwrap();
+    let port = start(dir.clone());
+
+    let (status, page) = req(port, "GET", "/vectric", None);
+    assert!(status == 200 && page.contains("Vectric tools"));
+    let list = get_json(port, "/api/vtdb");
+    let files = list["files"].as_array().unwrap();
+    assert_eq!(files.len(), 2);
+    assert_eq!(files[1]["name"], "Tools.vtdb");
+    assert_eq!(files[1]["tools"], 5);
+    assert_eq!(files[0]["ok"], false);
+
+    let whole = get_json(port, "/api/vtdb/Tools.vtdb");
+    assert_eq!(whole["schema_version"], 13);
+    assert_eq!(whole["outline"][0]["kind"], "folder");
+    let editable: Vec<&str> =
+        whole["columns"]["entry"].as_array().unwrap().iter().filter(|c| c["editable"] == true).map(|c| c["name"].as_str().unwrap()).collect();
+    assert_eq!(editable, ["name", "notes", "expanded"]);
+    let tool = get_json(port, "/api/vtdb/Tools.vtdb/tool/geo-em");
+    assert_eq!(tool["cutting"].as_array().unwrap().len(), 2);
+    let tag = whole["tag"].as_str().unwrap().to_string();
+    assert_eq!(tool["tag"], tag.as_str());
+
+    // A save of two tables: both or neither.
+    let if_match = format!("If-Match: \"{tag}\"\r\n");
+    let bad = r#"{"sets":[{"table":"geometry","id":"geo-em","changes":{"diameter":"0.3"}},{"table":"cutting","id":"cut-em-oak","changes":{"feed_rate":"fast"}}]}"#;
+    let (status, reply) = req_with(port, "POST", "/api/vtdb/Tools.vtdb/save", &if_match, bad);
+    assert_eq!(status, 400, "{reply}");
+    assert_eq!(get_json(port, "/api/vtdb/Tools.vtdb/tool/geo-em")["geometry"]["diameter"], 0.25);
+    let good = r#"{"sets":[{"table":"geometry","id":"geo-em","changes":{"diameter":"0.3"}},{"table":"cutting","id":"cut-em-oak","changes":{"feed_rate":"90"}}]}"#;
+    let (status, reply) = req_with(port, "POST", "/api/vtdb/Tools.vtdb/save", &if_match, good);
+    assert_eq!(status, 200, "{reply}");
+    assert_eq!(reply["changed"], 2);
+    assert_eq!(reply["backup"].as_str().unwrap().len(), "Tools.vtdb.2000-01-01.bak".len());
+    let new_tag = reply["tag"].as_str().unwrap().to_string();
+    assert_ne!(new_tag, tag);
+
+    // The old version is refused, whatever it asks.
+    let (status, reply) = req_with(port, "POST", "/api/vtdb/Tools.vtdb/remove", &if_match, r#"{"id":"geo-em"}"#);
+    assert_eq!(status, 409, "{reply}");
+    assert!(reply["error"].as_str().unwrap().contains("nothing was saved"));
+
+    // Folders, tools and cutting rows.
+    let (status, reply) = req_with(port, "POST", "/api/vtdb/Tools.vtdb/add-folder", "", r#"{"parent":"t-root","name":"Spirals"}"#);
+    assert_eq!(status, 200, "{reply}");
+    let folder = reply["id"].as_str().unwrap().to_string();
+    let add = format!(r#"{{"folder":"{folder}","changes":{{"name_format":"S6","tool_type":"end mill","units":"mm","diameter":"6"}}}}"#);
+    let (status, reply) = req_with(port, "POST", "/api/vtdb/Tools.vtdb/add", "", &add);
+    assert_eq!(status, 200, "{reply}");
+    let new = reply["id"].as_str().unwrap().to_string();
+    let cut = format!(r#"{{"id":"{new}","machine":"mach-1","material":"mat-oak","changes":{{"feed_rate":"1500"}}}}"#);
+    assert_eq!(req_with(port, "POST", "/api/vtdb/Tools.vtdb/add-cutting", "", &cut).0, 200);
+    // A copy of another machine's row by its entity id.
+    let from_row = r#"{"id":"geo-em","machine":"mach-1","material":"mat-mdf","from_row":"ent-em-oak"}"#;
+    assert_eq!(req_with(port, "POST", "/api/vtdb/Tools.vtdb/add-cutting", "", from_row).0, 200);
+    let em = get_json(port, "/api/vtdb/Tools.vtdb/tool/geo-em");
+    let mdf = em["cutting"].as_array().unwrap().iter().find(|c| c["material"]["name"] == "MDF").unwrap();
+    assert_eq!(mdf["data"]["feed_rate"], 90.0);
+    let (status, reply) = req_with(port, "POST", "/api/vtdb/Tools.vtdb/copy", "", &format!(r#"{{"id":"{new}","name":"S6 B"}}"#));
+    assert_eq!(status, 200, "{reply}");
+    let copy = reply["id"].as_str().unwrap().to_string();
+    let (status, reply) = req_with(port, "POST", "/api/vtdb/Tools.vtdb/remove-folder", "", &format!(r#"{{"id":"{folder}"}}"#));
+    assert_eq!(status, 400);
+    assert!(reply["error"].as_str().unwrap().contains("the folder 'Spirals' isn't empty"), "{reply}");
+    let rename = format!(r#"{{"table":"entry","id":"{folder}","changes":{{"name":"Spiral bits"}}}}"#);
+    assert_eq!(req_with(port, "POST", "/api/vtdb/Tools.vtdb/set", "", &rename).0, 200);
+    for id in [&new, &copy] {
+        assert_eq!(req_with(port, "POST", "/api/vtdb/Tools.vtdb/remove", "", &format!(r#"{{"id":"{id}"}}"#)).0, 200);
+    }
+    assert_eq!(req_with(port, "POST", "/api/vtdb/Tools.vtdb/remove-folder", "", &format!(r#"{{"id":"{folder}"}}"#)).0, 200);
+    let (status, reply) = req_with(port, "POST", "/api/vtdb/Tools.vtdb/remove-cutting", "", r#"{"entity":"nope"}"#);
+    assert!(status == 400 && reply["error"].as_str().unwrap().contains("no cutting data 'nope'"), "{reply}");
+
+    // No paths out of the folder, no other sites, no missing files.
+    assert_eq!(req(port, "GET", "/api/vtdb/..%2Fsecret", None).0, 400);
+    assert_eq!(req(port, "GET", "/api/vtdb/missing.vtdb", None).0, 404);
+    let (status, _) = req_with(port, "POST", "/api/vtdb/Tools.vtdb/remove", "Origin: http://evil.example\r\n", r#"{"id":"geo-vb"}"#);
+    assert_eq!(status, 403);
+    assert_eq!(get_json(port, "/api/vtdb")["files"][1]["tools"], 5);
+    let conn = rusqlite::Connection::open(dir.join("Tools.vtdb")).unwrap();
+    assert_eq!(conn.query_row("PRAGMA integrity_check", [], |r| r.get::<_, String>(0)).unwrap(), "ok");
+}
