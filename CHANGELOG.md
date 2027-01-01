@@ -23,6 +23,11 @@ release workflow refuses a tag `vX.Y.Z` without a `## X.Y.Z` section.
 - Moving tools and folders: `camcarve-vault vtdb move | move-folder` (into a folder, at a position,
   or before/after an entry), and on the Vectric page by drag and drop, ↑ / ↓ and Move…. Folder order
   stays without gaps; a folder can't be moved inside itself; a tool in no folder is given a place.
+- Fixed: the Vectric import doubled engraving and tapered ball nose angles. Vectric stores the
+  included angle for every type (Aspire 12 shows half of it as the side angle: a stored 30 shows
+  15), so an imported 5.38° tapered ball nose came in at 21.52° included instead of 10.76°. Angles
+  now come over as stored, and a name template's `{Side Angle}` is half of it. The test data had
+  stored side angles, the same mistake, and now stores what Vectric does.
 
 ## 0.4.1
 

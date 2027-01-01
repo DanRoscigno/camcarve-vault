@@ -233,8 +233,9 @@ What comes over:
 
 - The folder tree becomes tool groups, named by their path (`Imperial / V-Bits`).
 - Ball nose, end mill, radiused end mill (a bull nose), V-bit, engraving (a V-bit with a flat
-  tip), tapered ball nose and drill. Vectric gives an engraving tool's and a tapered ball nose's
-  angle as the half angle; SolidCraft Routing's is the included angle, so it is doubled.
+  tip), tapered ball nose and drill. Angles come over as they are: Vectric stores the included
+  angle for every type, as SolidCraft Routing keeps it. (Aspire shows an engraving tool's and a
+  tapered ball nose's as half of it, the side angle, and so does a name template's `{Side Angle}`.)
 - Names, filling in Vectric's name templates (`{Tool Type} ({Diameter|F}{Units Short})` becomes
   `End Mill (1/4")`), and notes. A name used twice gets "(2)".
 - Cutting data per material and machine, converted to mm and mm/min from whichever units Vectric

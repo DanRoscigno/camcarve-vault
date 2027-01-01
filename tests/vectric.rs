@@ -59,14 +59,14 @@ fn vectric_tools_convert_to_carvepath() {
     let hard = ball.cutting_for("Hardwood", "Test Router");
     assert!(close(hard.feed, 1200.0) && close(hard.plunge_feed, 300.0) && close(hard.stepover, 0.1), "{hard:?}");
 
-    // Engraving: a half angle, so a V-bit of twice it, with its flat tip. Cutting data for any
-    // material.
+    // Engraving: a V-bit of the stored included angle (30°), with its flat tip; the name's
+    // {Side Angle} is half of it, as Aspire shows it. Cutting data for any material.
     let engr = tool("Engraving (15°, Tip 0.2 - 3mm)");
     assert_eq!(engr.geometry.kind, ToolKind::VBit);
     assert!(close(engr.geometry.angle_deg, 30.0) && close(engr.geometry.tip_diameter, 0.2));
     assert_eq!(engr.cutting[0].material, "");
 
-    // Tapered ball nose: half angle doubled, stepover a fraction of the ball tip.
+    // Tapered ball nose: the stored included angle as is, stepover a fraction of the ball tip.
     let tbn = tool("Tapered 1/16\" tip");
     assert_eq!(tbn.geometry.kind, ToolKind::TaperedBallNose);
     assert!(close(tbn.geometry.angle_deg, 7.0) && close(tbn.geometry.tip_radius, 0.79375));
@@ -114,4 +114,22 @@ fn not_a_vectric_database() {
     assert!(e.contains("isn't an SQLite"), "{e}");
     // A cut-short file is an error, not a panic.
     assert!(vectric::read(&VTDB[..3000]).is_err());
+}
+
+/// The Vectric 12 fixture, whose angles are as Aspire 12 writes them: a tapered ball nose's
+/// included angle (7.16 for a 3.58° side angle) comes through as is, as does a V-bit's.
+#[test]
+fn angles_are_included_angles_as_aspire_stores_them() {
+    let dir = std::env::temp_dir().join(format!("vault-vectric-angles-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let path = dir.join("v12.vtdb");
+    rusqlite::Connection::open(&path).unwrap().execute_batch(include_str!("data/vectric-v12.sql")).unwrap();
+    let bytes = std::fs::read(&path).unwrap();
+    let v = vectric::read(&bytes).expect("read");
+    let tool = |name: &str| v.library.tools().map(|(_, t)| t).find(|t| t.name == name).unwrap_or_else(|| panic!("no tool '{name}'")).clone();
+    let tbn = tool("My tapered");
+    assert_eq!(tbn.geometry.kind, ToolKind::TaperedBallNose);
+    assert!(close(tbn.geometry.angle_deg, 7.16), "{}", tbn.geometry.angle_deg);
+    assert!(close(tool("V-Bit 90 6mm").geometry.angle_deg, 90.0));
 }
