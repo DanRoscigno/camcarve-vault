@@ -171,7 +171,6 @@ const LABEL = { diameter: "Diameter (D)", included_angle: "Angle", flat_diameter
   num_flutes: "Flutes", flute_length: "Flute length", stepdown: "Pass depth", stepover: "Stepover", clear_stepover: "Clearance stepover",
   spindle_speed: "Spindle speed", feed_rate: "Feed rate", plunge_rate: "Plunge rate", tool_number: "Tool number", notes: "Notes" };
 const LENGTHY = new Set(["diameter", "flat_diameter", "tip_radius", "flute_length"]);
-const CUT_MAIN = ["stepdown", "stepover", "clear_stepover", "spindle_speed", "feed_rate", "plunge_rate", "tool_number"];
 
 let files = [];
 let fileName = localStorage.getItem("vtdb.file") || null;
@@ -556,8 +555,8 @@ function cuttingForm(row) {
     ${field("cutting", "length_units", { row, label: "Length units", options: LENGTH })}
     ${field("cutting", "rate_units", { row, label: "Feed units", options: RATE })}
     ${field("cutting", "stepdown", { row, unit: lu })}
-    <label class="f">Stepover<div class="withunit">${has("cutting", "stepover") ? `<input data-table="cutting" data-col="stepover" data-row="${esc(rowId(row))}" value="${esc(shown("cutting", "stepover", row))}" inputmode="decimal" class="${(edits.cutting[rowId(row)] || {}).stepover !== undefined ? "changed" : ""}">` : ""}<span>${esc(lu)}</span><input id="stepPct" inputmode="decimal" style="max-width:80px" aria-label="Stepover percent"><span>%</span></div></label>
-    ${field("cutting", "clear_stepover", { row, unit: lu })}
+    ${stepField("stepover", row, lu)}
+    ${stepField("clear_stepover", row, lu)}
     ${field("cutting", "spindle_speed", { row, unit: "r.p.m." })}
     ${field("cutting", "feed_rate", { row, unit: ru })}
     ${field("cutting", "plunge_rate", { row, unit: ru })}
@@ -567,7 +566,17 @@ function cuttingForm(row) {
   </div>`;
 }
 
-/// Figures worked out from others, as Aspire shows them: the stepover as a share of the
+/// A stepover: a length, and beside it the same as a percentage of the tool's diameter. Typing
+/// either sets the length, which is what Vectric keeps.
+function stepField(name, row, lu) {
+  if (!has("cutting", name)) return "";
+  const changed = (edits.cutting[rowId(row)] || {})[name] !== undefined;
+  return `<label class="f">${esc(LABEL[name])}<div class="withunit">` +
+    `<input data-table="cutting" data-col="${name}" data-row="${esc(rowId(row))}" value="${esc(shown("cutting", name, row))}" inputmode="decimal" class="${changed ? "changed" : ""}">` +
+    `<span>${esc(lu)}</span><input data-pct="${name}" inputmode="decimal" style="max-width:80px" aria-label="${esc(LABEL[name])} as a percentage of the diameter"><span>%</span></div></label>`;
+}
+
+/// Figures worked out from others, as Aspire shows them: each stepover as a share of the
 /// diameter, and the chip load (feed per tooth).
 function renderCalcs() {
   const row = cutRow();
@@ -575,9 +584,11 @@ function renderCalcs() {
   const num = (s) => (s === "" ? NaN : Number(s));
   const dia = num(shown("geometry", "diameter")) * MM(Number(shown("geometry", "units")));
   const lunit = Number(shown("cutting", "length_units", row));
-  const so = num(shown("cutting", "stepover", row)) * MM(lunit);
-  const pct = $("#stepPct");
-  if (document.activeElement !== pct) pct.value = isFinite(dia) && dia > 0 && isFinite(so) ? +(so / dia * 100).toFixed(1) : "";
+  for (const pct of document.querySelectorAll("[data-pct]")) {
+    if (document.activeElement === pct) continue;
+    const so = num(shown("cutting", pct.dataset.pct, row)) * MM(lunit);
+    pct.value = isFinite(dia) && dia > 0 && isFinite(so) ? +(so / dia * 100).toFixed(1) : "";
+  }
   const feed = num(shown("cutting", "feed_rate", row)) * (RATE_MM_PER_MIN[Number(shown("cutting", "rate_units", row))] ?? NaN);
   const rpm = num(shown("cutting", "spindle_speed", row));
   const flutes = num(shown("geometry", "num_flutes"));
@@ -588,15 +599,19 @@ function renderCalcs() {
 
 $("#view").addEventListener("input", (e) => {
   const t = e.target;
-  if (t.id === "stepPct") {
+  if (t.dataset.pct) {
+    const name = t.dataset.pct;
     const row = cutRow();
     const dia = Number(shown("geometry", "diameter")) * MM(Number(shown("geometry", "units")));
     const lunit = Number(shown("cutting", "length_units", row));
     if (t.value !== "" && isFinite(Number(t.value)) && dia > 0) {
-      const v = +(Number(t.value) / 100 * dia / MM(lunit)).toPrecision(6);
-      setEdit("cutting", "stepover", String(v), row);
-      const so = $('[data-col="stepover"][data-row]');
-      if (so) { so.value = String(v); so.classList.add("changed"); }
+      const v = String(+(Number(t.value) / 100 * dia / MM(lunit)).toPrecision(6));
+      setEdit("cutting", name, v, row);
+      // The length, in the form and in All fields.
+      for (const so of document.querySelectorAll(`[data-table="cutting"][data-col="${name}"][data-row]`)) {
+        so.value = v;
+        so.classList.toggle("changed", (edits.cutting[rowId(row)] || {})[name] !== undefined);
+      }
     }
     return;
   }

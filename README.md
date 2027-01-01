@@ -288,8 +288,8 @@ folder's `.vtdb` files, each as Vectric's own tree of folders and tools beside a
 
 - A tool shows the fields Vectric's own form shows for its type (a V-bit's angle and flat
   diameter, a tapered ball nose's tip radius, …), in its units, and its cutting data one row at a
-  time: a material's, or the machine-wide row with the tool number. The stepover can be typed as
-  a percentage of the diameter, and the chip load is worked out as Aspire does. **All fields**
+  time: a material's, or the machine-wide row with the tool number. The stepover and clearance
+  stepover can be typed as a percentage of the diameter, and the chip load is worked out as Aspire does. **All fields**
   shows every column Vectric keeps, as stored.
 - **Save** writes every change to the tool in one transaction, behind the day's backup; a refused
   value names the field and changes nothing. Leaving a tool with unsaved changes asks first.
