@@ -67,7 +67,7 @@ fn tree_lists_tools_in_folder_order() {
             ("Library/Carving".into(), "My tapered".into(), true),
             ("Library".into(), "Ogee 3/4\"".into(), true),
             // A geometry no entry points at is still listed.
-            ("".into(), "{Tool Type} ({Diameter|F}{Units Short})".into(), false),
+            ("".into(), "Ball Nose (1/8\")".into(), false),
         ]
     );
 }
@@ -330,8 +330,11 @@ fn removing_a_tool_takes_its_rows_and_closes_the_gap() {
     let mut db = Vtdb::open(&path).unwrap();
     db.remove_tool("t-vb").unwrap();
     assert!(db.find("geo-vb").is_err());
+    // The Vault holds the file while it has it open (exclusive locking): close it to look.
+    drop(db);
     assert_eq!(sql_one::<i64>(&path, "SELECT COUNT(*) FROM tool_entity WHERE tool_geometry_id = 'geo-vb'"), 0);
     assert_eq!(sql_one::<i64>(&path, "SELECT COUNT(*) FROM tool_cutting_data WHERE id = 'cut-vb-mdf'"), 0);
+    let mut db = Vtdb::open(&path).unwrap();
     // Removing entries from the top and from inside folders; assert_tidy checks the orders.
     db.remove_tool("geo-form").unwrap();
     db.remove_tool("geo-loose").unwrap();
@@ -396,12 +399,13 @@ fn a_drill_bank_goes_with_its_tool() {
     let copy = db.copy_tool("geo-em", None, None).unwrap();
     let bank = db.tool(&copy.geometry).unwrap().geometry.get("drill_bank_data_id").as_str().unwrap().to_string();
     assert_ne!(bank, "bank-1");
+    // The Vault holds the file while it has it open (exclusive locking): close it to look.
+    drop(db);
     assert_eq!(sql_one::<i64>(&path, &format!("SELECT COUNT(*) FROM drill_bank_drill WHERE drill_bank_data_id = '{bank}'")), 2);
-    db.remove_tool("geo-em").unwrap();
+    Vtdb::open(&path).unwrap().remove_tool("geo-em").unwrap();
     assert_eq!(sql_one::<i64>(&path, "SELECT COUNT(*) FROM drill_bank_data WHERE id = 'bank-1'"), 0);
     assert_eq!(sql_one::<i64>(&path, "SELECT COUNT(*) FROM drill_bank_drill WHERE drill_bank_data_id = 'bank-1'"), 0);
     assert_eq!(sql_one::<i64>(&path, &format!("SELECT COUNT(*) FROM drill_bank_drill WHERE drill_bank_data_id = '{bank}'")), 2);
-    drop(db);
     assert_tidy(&path);
 }
 
@@ -495,7 +499,7 @@ fn tools_and_folders_move() {
     db.move_tool("geo-loose", &Dest::After("t-em".into())).unwrap();
     let loose = db.find("geo-loose").unwrap();
     assert!(loose.entry.is_some());
-    assert_eq!(names_in(&db, "Library/End Mills"), ["Carving/", "End Mill (1/4\")", "{Tool Type} ({Diameter|F}{Units Short})"]);
+    assert_eq!(names_in(&db, "Library/End Mills"), ["Carving/", "End Mill (1/4\")", "Ball Nose (1/8\")"]);
     drop(db);
     assert_tidy(&path);
 }
@@ -530,4 +534,40 @@ fn cli_move() {
         assert!(!ok && err.contains(why), "{args:?}: {err}");
     }
     assert_tidy(&path);
+}
+
+/// Vectric keeps NAME-shm while it has the database open; the Vault then refuses the file, and its
+/// own connections (exclusive locking) leave no -shm or -wal behind.
+#[test]
+fn a_database_open_in_vectric_is_refused_and_the_vault_leaves_no_shm() {
+    let path = fixture("in-use");
+    let shm = path.with_file_name("Tools.vtdb-shm");
+    let wal = path.with_file_name("Tools.vtdb-wal");
+    {
+        let mut db = Vtdb::open(&path).unwrap();
+        db.set(&Target::Geometry("geo-em".into()), &kv(&[("notes", "downcut")])).unwrap();
+        assert!(!shm.exists(), "no -shm while the Vault has the file");
+    }
+    assert!(!shm.exists() && !wal.exists(), "nothing left once it closes");
+    assert_eq!(sql_one::<String>(&path, "SELECT notes FROM tool_geometry WHERE id = 'geo-em'"), "downcut");
+
+    std::fs::write(&shm, b"").unwrap();
+    let Err(e) = Vtdb::open(&path) else { panic!("opened a file Vectric has open") };
+    assert!(e.contains("Tools.vtdb is open in another program") && e.contains("close Aspire or VCarve"), "{e}");
+    let (ok, _, err) = cli(&["vtdb", "tree", path.to_str().unwrap()]);
+    assert!(!ok && err.contains("is open in another program"), "{err}");
+    std::fs::remove_file(&shm).unwrap();
+    assert!(Vtdb::open(&path).is_ok());
+}
+
+/// A name template is shown filled in, as Vectric shows it; the stored template is kept.
+#[test]
+fn name_templates_are_shown_filled_in() {
+    let path = fixture("templates");
+    let db = Vtdb::open(&path).unwrap();
+    let loose = db.tools().unwrap().into_iter().find(|t| t.geometry == "geo-loose").unwrap();
+    assert_eq!(loose.name, "Ball Nose (1/8\")");
+    assert_eq!(db.find("Ball Nose (1/8\")").unwrap().geometry, "geo-loose");
+    drop(db);
+    assert_eq!(sql_one::<String>(&path, "SELECT name_format FROM tool_geometry WHERE id = 'geo-loose'"), "{Tool Type} ({Diameter|F}{Units Short})");
 }

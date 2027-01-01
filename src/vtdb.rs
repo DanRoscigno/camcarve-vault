@@ -151,6 +151,24 @@ pub struct ToolRef {
     pub tool_type: i64,
 }
 
+/// Why `path` looks open in another program, if it does. Aspire and VCarve open their databases
+/// in WAL mode, with the index shared through NAME.vtdb-shm for as long as they have it open; the
+/// Vault's own connections (exclusive locking) never make one. File locks don't reach across a
+/// Parallels shared folder, so this file is the only sign the Mac side has that Vectric on Windows
+/// is using the database.
+pub fn in_use(path: &Path) -> Option<String> {
+    let name = path.file_name()?.to_string_lossy().into_owned();
+    let shm = path.with_file_name(format!("{name}-shm"));
+    shm.exists().then(|| {
+        format!(
+            "{name} is open in another program (it has a {name}-shm file): close Aspire or VCarve, \
+             then try again. If neither is running, the file was left by one that stopped without \
+             closing the database, or by another program (the Mac's sqlite3 keeps it): open and close \
+             the database in Aspire once, or delete {name}-shm"
+        )
+    })
+}
+
 /// One line of the tree: a folder (`path` is the folders above it) or a tool.
 #[derive(Debug, Clone, PartialEq, serde::Serialize)]
 #[serde(tag = "kind", rename_all = "lowercase")]
@@ -316,7 +334,15 @@ impl Vtdb {
         if !path.is_file() {
             return Err(format!("{} doesn't exist", path.display()));
         }
+        if let Some(busy) = in_use(path) {
+            return Err(busy);
+        }
         let conn = Connection::open_with_flags(path, OpenFlags::SQLITE_OPEN_READ_WRITE | OpenFlags::SQLITE_OPEN_NO_MUTEX).map_err(sql_err)?;
+        // Exclusive locking: SQLite keeps a WAL file's index in this process's memory rather than
+        // in a shared NAME-shm file. A shared index can't work between the Mac and Windows over a
+        // Parallels shared folder (the file won't even open), and the Vault is meant to be the only
+        // program using the file while it works: it holds the file from the first read to close.
+        conn.pragma_update(None, "locking_mode", "EXCLUSIVE").map_err(sql_err)?;
         conn.busy_timeout(Duration::from_secs(2)).map_err(sql_err)?;
         // Checked on this connection's writes only; the file keeps no such setting.
         conn.pragma_update(None, "foreign_keys", true).map_err(sql_err)?;
@@ -481,18 +507,29 @@ impl Vtdb {
     pub fn outline(&self) -> Result<Vec<Line>, String> {
         let nodes = self.tree()?;
         let mut geometry: BTreeMap<String, (String, i64)> = BTreeMap::new();
-        let mut st = self.conn.prepare("SELECT id, name_format, tool_type FROM tool_geometry ORDER BY rowid").map_err(sql_err)?;
+        let mut st = self.conn.prepare("SELECT * FROM tool_geometry ORDER BY rowid").map_err(sql_err)?;
+        let cols: Vec<String> = st.column_names().map(|c| c.to_ascii_lowercase()).collect();
+        let at = |c: &str| cols.iter().position(|x| x == c);
+        let (i_id, i_name, i_type, i_units) = (at("id"), at("name_format"), at("tool_type"), at("units"));
         let mut order: Vec<String> = Vec::new();
-        for r in st
-            .query_map([], |r| {
-                Ok((r.get::<_, String>(0)?, r.get::<_, Option<String>>(1)?.unwrap_or_default(), r.get::<_, Option<i64>>(2)?.unwrap_or(-1)))
-            })
-            .map_err(sql_err)?
-        {
-            let (id, name, kind) = r.map_err(sql_err)?;
+        let mut rows = st.query([]).map_err(sql_err)?;
+        while let Some(r) = rows.next().map_err(sql_err)? {
+            let get_i = |i: Option<usize>| i.and_then(|i| r.get::<_, Option<i64>>(i).ok().flatten());
+            let id = i_id.and_then(|i| r.get::<_, String>(i).ok()).unwrap_or_default();
+            let format = i_name.and_then(|i| r.get::<_, Option<String>>(i).ok().flatten()).unwrap_or_default();
+            let kind = get_i(i_type).unwrap_or(-1);
+            // A name template (`{Tool Type} ({Diameter|F}{Units Short})`) is shown filled in, as
+            // Vectric shows it; the stored name_format is untouched.
+            let name = if format.contains('{') {
+                let n = |c: &str| at(c).and_then(|i| r.get::<_, Option<f64>>(i).ok().flatten()).unwrap_or(0.0);
+                crate::vectric::expand(&format, kind, get_i(i_units).unwrap_or(0), &n)
+            } else {
+                format
+            };
             order.push(id.clone());
             geometry.insert(id, (name, kind));
         }
+        drop(rows);
         let mut children: BTreeMap<Option<&str>, Vec<&Node>> = BTreeMap::new();
         let ids: std::collections::HashSet<&str> = nodes.iter().map(|n| n.id.as_str()).collect();
         for n in &nodes {
@@ -1049,6 +1086,11 @@ impl Vtdb {
             return Err(format!("can't name a backup for {}", self.path.display()));
         };
         self.conn.execute("VACUUM INTO ?1", [s]).map_err(|e| format!("couldn't make the backup {}: {}", to.display(), sql_err(e)))?;
+        // On a drive without Mac file attributes (a Parallels shared Windows folder), macOS keeps a
+        // new file's attributes in a "._NAME" file beside it. Aspire's folder needn't collect them.
+        if let Some(name) = to.file_name() {
+            let _ = std::fs::remove_file(to.with_file_name(format!("._{}", name.to_string_lossy())));
+        }
         Ok(Some(to))
     }
 }
