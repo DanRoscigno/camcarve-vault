@@ -23,6 +23,8 @@ release workflow refuses a tag `vX.Y.Z` without a `## X.Y.Z` section.
 - Machines and materials: `camcarve-vault vtdb machines | machine | set-machine | remove-machine |
   materials | add-material | rename-material | remove-material`, and a **Machines & materials** view
   on the Vectric page. Names are unique ignoring case; one that cutting rows use can't be removed.
+- The daily backup is in WAL mode, as Vectric keeps its tool database, so restoring it is a rename.
+  (SQLite's `VACUUM INTO` wrote it in rollback-journal mode; Aspire converted it on opening.)
 - `camcarve-vault vtdb copy-cutting --from MACHINE --to MACHINE` (with `--material`, `--folder`,
   `--replace`, `--dry-run`), and **Copy cutting data to…** on the page: one machine's cutting data
   copied to another, the rows it lacks made, the rows it has kept unless replaced.

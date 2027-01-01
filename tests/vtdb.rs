@@ -113,7 +113,12 @@ fn an_edit_changes_only_the_named_columns_and_backs_up_first() {
     assert_eq!(r.changed[1].after, Cell::Null);
     let backup = r.backup.expect("the first write of the day backs up");
     assert!(backup.file_name().unwrap().to_string_lossy().starts_with("Tools.vtdb.20"));
-    // The backup is the file as it was, a database of its own.
+    // The backup is the file as it was, a database of its own, in WAL mode as Vectric keeps it
+    // (header bytes 18 and 19 are 2), with nothing left beside it.
+    let head = std::fs::read(&backup).unwrap();
+    assert_eq!((head[18], head[19]), (2, 2), "the backup is in WAL mode");
+    let name = backup.file_name().unwrap().to_string_lossy().into_owned();
+    assert!(!backup.with_file_name(format!("{name}-wal")).exists() && !backup.with_file_name(format!("{name}-shm")).exists());
     assert_eq!(dump(&backup), before);
     drop(db);
 
