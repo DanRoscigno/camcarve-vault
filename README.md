@@ -276,6 +276,14 @@ camcarve-vault vtdb remove-folder MyTools.vtdb "MyTools/Spare"
 camcarve-vault vtdb move MyTools.vtdb 74f3 --folder "MyTools/Ball Nose" --position 1
 camcarve-vault vtdb move MyTools.vtdb 74f3 --after ef03
 camcarve-vault vtdb move-folder MyTools.vtdb "MyTools/Surfacing" --before "MyTools/End Mills"
+
+camcarve-vault vtdb machines MyTools.vtdb                  # each with how many cutting rows use it
+camcarve-vault vtdb machine  MyTools.vtdb "Shop Router"    # every column of one machine
+camcarve-vault vtdb set-machine MyTools.vtdb "Shop Router" name="Big Router" max_width=48
+camcarve-vault vtdb materials MyTools.vtdb
+camcarve-vault vtdb add-material MyTools.vtdb "Baltic Birch"
+camcarve-vault vtdb rename-material MyTools.vtdb "Baltic Birch" "Birch Ply"
+camcarve-vault vtdb remove-material MyTools.vtdb "Birch Ply"
 ```
 
 A new tool starts with no cutting data. `add-cutting` gives it a row for a material (or `any`,
@@ -285,8 +293,13 @@ of its rows with `--copy-from`. A copy brings all of a tool's cutting data, and 
 under new ids. Removing a tool removes its cutting data and drill bank; a folder is removed only
 when empty. `move` and `move-folder` put a tool or a folder (with everything in it) into a
 folder, at its end or at `--position N` (1 the first), or `--before` / `--after` a tool or a folder;
-a folder can't go inside itself, and a tool in no folder is given a place. Machines and materials
-must already be in the database. `tool_type`, `units` and
+a folder can't go inside itself, and a tool in no folder is given a place.
+
+Materials can be added, renamed and removed; machines renamed, their details changed (make, model,
+controller, size), and removed. A machine or material that cutting rows use can't be removed, and
+two can't share a name, ignoring case. Machines aren't added here: Aspire keeps the rest of a
+machine's setup (its post processor, for one) outside the tool database, so a new machine comes
+from Aspire. `tool_type`, `units` and
 `rate_units` take words as well as Vectric's codes (`end mill`, `v bit`, `in`, `mm/min`, …).
 Names that are Vectric templates (`{Tool Type} ({Diameter|F}{Units Short})`) are shown filled in,
 as Vectric shows them (`Ball Nose (1/8")`); the template itself is kept.
@@ -334,6 +347,8 @@ folder's `.vtdb` files, each as Vectric's own tree of folders and tools beside a
 - Drag a tool or a folder in the tree to move it: on a tool, the top half drops before it and the
   bottom half after; on a folder, the edges drop beside it and the middle into it. **↑** / **↓**
   move the selected tool or folder one place in its folder, and **Move…** to any folder.
+- **Machines & materials** lists the machines, with their details to edit, and the materials, to
+  add, rename or remove, each with how many cutting rows use it.
 - **＋ Tool** and **＋ Folder** add to the selected folder (or the selected tool's); a tool has
   **Copy…** and **Remove…**, a folder can be renamed, and removed when empty. **Add cutting
   data…** starts a row empty in the tool's units or as a copy of any of its rows.

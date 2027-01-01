@@ -20,6 +20,9 @@ release workflow refuses a tag `vX.Y.Z` without a `## X.Y.Z` section.
   single transaction; tools, folders and cutting rows can be added, copied, renamed and removed;
   a page whose copy is out of date is refused rather than overwriting. API under `/api/vtdb`.
 - `camcarve-vault-ui --no-browser` starts the server without opening a browser tab.
+- Machines and materials: `camcarve-vault vtdb machines | machine | set-machine | remove-machine |
+  materials | add-material | rename-material | remove-material`, and a **Machines & materials** view
+  on the Vectric page. Names are unique ignoring case; one that cutting rows use can't be removed.
 - Editing Aspire's or VCarve's own tool database in place, over a Parallels shared folder: `.vtdb`
   files are opened with SQLite's exclusive locking (no shared `-shm` file, which made the file
   impossible to open there), a database Vectric has open (a `-shm` file beside it) is refused with

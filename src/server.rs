@@ -62,9 +62,11 @@
 //! and is refused with 409 when anything in the database changed since. Changes reply with the
 //! new `tag`, and `backup` when the change made the day's backup.
 //!   GET    /api/vtdb                   the .vtdb files -> {"files": [{"name", "ok", "tools"|"error"}]}
-//!   GET    /api/vtdb/NAME              the tree, machines, materials and editable columns
+//!   GET    /api/vtdb/NAME              the tree, machines (names and every column), materials,
+//!                                      how many cutting rows use each, and editable columns
 //!   GET    /api/vtdb/NAME/tool/ID      one tool: geometry and cutting rows
-//!   POST   /api/vtdb/NAME/set          {"table": geometry|cutting|entry, "id", "changes": {COL: text}}
+//!   POST   /api/vtdb/NAME/set          {"table": geometry|cutting|entry|machine|material, "id",
+//!                                       "changes": {COL: text}}
 //!   POST   /api/vtdb/NAME/save         {"sets": [such changes]}: all in one transaction
 //!   POST   /api/vtdb/NAME/add          {"folder": ID|null, "changes"}          -> {"id"}
 //!   POST   /api/vtdb/NAME/copy         {"id", "folder"?: ID|null, "name"?}     -> {"id"}
@@ -78,6 +80,9 @@
 //!                                      "from_row"?: ENTITY, "changes"?}  a copy of a material's row
 //!                                      on that machine, or of any of the tool's rows
 //!   POST   /api/vtdb/NAME/remove-cutting {"entity"}
+//!   POST   /api/vtdb/NAME/add-material {"name"}                              -> {"id"}
+//!   POST   /api/vtdb/NAME/remove-material {"id"}  (one no cutting row uses)
+//!   POST   /api/vtdb/NAME/remove-machine  {"id"}  (one no cutting row uses)
 //!
 //! A request that changes a database may send `If-Match` with the ETag its page loaded; when
 //! the file has changed since (another tab, the CLI, SolidCraft Routing), it is refused with 409 and
@@ -1206,10 +1211,14 @@ fn vtdb_whole(db: &crate::vtdb::Vtdb, name: &str) -> ApiResult {
         "outline": db.outline()?,
         "machines": db.machines()?,
         "materials": db.materials()?,
+        // Every column of each machine, and how many cutting rows each machine and material has.
+        "machine_rows": db.machines()?.iter().map(|m| db.machine(&m.id)).collect::<Result<Vec<_>, _>>()?,
+        "uses": { "machine": db.uses("machine")?, "material": db.uses("material")? },
         "columns": {
             "geometry": t(Target::Geometry(String::new()))?,
             "cutting": t(Target::Cutting(String::new()))?,
             "entry": t(Target::Entry(String::new()))?,
+            "machine": t(Target::Machine(String::new()))?,
         },
     }))
 }
@@ -1232,8 +1241,15 @@ fn vtdb_target(table: &str, id: String) -> Result<crate::vtdb::Target, String> {
         "geometry" => Ok(Target::Geometry(id)),
         "cutting" => Ok(Target::Cutting(id)),
         "entry" => Ok(Target::Entry(id)),
+        "machine" => Ok(Target::Machine(id)),
+        "material" => Ok(Target::Material(id)),
         other => Err(format!("bad request: no table '{other}'")),
     }
+}
+
+#[derive(Deserialize)]
+struct VtdbName {
+    name: String,
 }
 
 #[derive(Deserialize)]
@@ -1408,6 +1424,19 @@ fn vtdb_route(dir: &Path, req: &Request, segs: &[&str], if_match: Option<&str>) 
                 "remove-cutting" => {
                     let b: VtdbEntity = body(req)?;
                     (serde_json::json!({}), db.remove_cutting(&b.entity)?)
+                }
+                "add-material" => {
+                    let b: VtdbName = body(req)?;
+                    let (id, backup) = db.add_material(&b.name)?;
+                    (serde_json::json!({ "id": id }), backup)
+                }
+                "remove-material" => {
+                    let b: VtdbId = body(req)?;
+                    (serde_json::json!({}), db.remove_material(&b.id)?.1)
+                }
+                "remove-machine" => {
+                    let b: VtdbId = body(req)?;
+                    (serde_json::json!({}), db.remove_machine(&b.id)?.1)
                 }
                 _ => return Err(ApiError("404 Not Found", "no such endpoint".into())),
             };

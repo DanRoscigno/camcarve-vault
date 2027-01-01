@@ -1454,6 +1454,33 @@ fn vectric_page_and_api() {
     assert_eq!(conn.query_row("PRAGMA integrity_check", [], |r| r.get::<_, String>(0)).unwrap(), "ok");
 }
 
+#[test]
+fn vectric_machines_and_materials_over_http() {
+    let dir = vtdb_folder("vtdb-mm");
+    let port = start(dir);
+    let whole = get_json(port, "/api/vtdb/Tools.vtdb");
+    assert_eq!(whole["machine_rows"][0]["model"], "R2");
+    assert_eq!(whole["uses"]["machine"]["mach-1"], 3);
+    assert_eq!(whole["uses"]["material"]["mat-oak"], 1);
+    assert!(whole["columns"]["machine"].as_array().unwrap().iter().any(|c| c["name"] == "max_width" && c["editable"] == true));
+
+    let (status, reply) = req_with(port, "POST", "/api/vtdb/Tools.vtdb/add-material", "", r#"{"name":"Walnut"}"#);
+    assert_eq!(status, 200, "{reply}");
+    let id = reply["id"].as_str().unwrap().to_string();
+    let rename = format!(r#"{{"table":"material","id":"{id}","changes":{{"name":"oak"}}}}"#);
+    let (status, reply) = req_with(port, "POST", "/api/vtdb/Tools.vtdb/set", "", &rename);
+    assert!(status == 400 && reply["error"].as_str().unwrap().contains("already a material"), "{reply}");
+    let (status, _) = req_with(port, "POST", "/api/vtdb/Tools.vtdb/set", "", r#"{"table":"machine","id":"mach-1","changes":{"name":"Big Router"}}"#);
+    assert_eq!(status, 200);
+    let (status, reply) = req_with(port, "POST", "/api/vtdb/Tools.vtdb/remove-machine", "", r#"{"id":"mach-1"}"#);
+    assert!(status == 400 && reply["error"].as_str().unwrap().contains("cutting rows"), "{reply}");
+    let (status, _) = req_with(port, "POST", "/api/vtdb/Tools.vtdb/remove-material", "", &format!(r#"{{"id":"{id}"}}"#));
+    assert_eq!(status, 200);
+    let whole = get_json(port, "/api/vtdb/Tools.vtdb");
+    assert_eq!(whole["machines"][0]["name"], "Big Router");
+    assert_eq!(whole["materials"].as_array().unwrap().len(), 2);
+}
+
 /// The page asks for several things at once. The Vault holds a .vtdb exclusively while it reads
 /// it, so the server takes these requests one at a time rather than refusing the ones that
 /// overlap; and a file Vectric has open (a -shm beside it) is refused as locked.

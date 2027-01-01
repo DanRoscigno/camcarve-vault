@@ -67,6 +67,17 @@ Vectric tool databases (Aspire, VCarve 11 and 12), edited in place — close Asp
                                                          (or any) on a machine (default: the only
                                                          one), copied from another of its rows or
                                                          empty in the tool's units
+  camcarve-vault vtdb machines FILE.vtdb [--json]          the machines, with how many cutting rows each has
+  camcarve-vault vtdb machine FILE.vtdb MACHINE           every column of one machine
+  camcarve-vault vtdb set-machine FILE.vtdb MACHINE COLUMN=VALUE...
+                                                         rename a machine (name=...) or change its
+                                                         make, model, controller_type, max_width, ...
+  camcarve-vault vtdb remove-machine FILE.vtdb MACHINE    remove a machine no cutting row uses
+  camcarve-vault vtdb materials FILE.vtdb [--json]         the materials, with how many cutting rows each has
+  camcarve-vault vtdb add-material FILE.vtdb NAME         add a material
+  camcarve-vault vtdb rename-material FILE.vtdb MATERIAL NAME
+                                                         rename a material
+  camcarve-vault vtdb remove-material FILE.vtdb MATERIAL  remove a material no cutting row uses
   camcarve-vault vtdb remove-cutting FILE.vtdb TOOL --material M|any [--machine M]
                                                          remove one row of a tool's cutting data
   a TOOL is its id, its tree entry's id, the start of either, or its name (any case); a PATH is
@@ -1489,6 +1500,10 @@ fn vtdb_flags(sub: &str) -> Option<Flags> {
         "add-cutting" => f(&["material", "machine", "copy-from"], &[], 64),
         "remove-cutting" => f(&["material", "machine"], &[], 2),
         "move" | "move-folder" => f(&["folder", "position", "before", "after"], &[], 2),
+        "machines" | "materials" => f(&[], &["json"], 1),
+        "machine" | "remove-machine" | "add-material" | "remove-material" => f(&[], &[], 2),
+        "set-machine" => f(&[], &[], 64),
+        "rename-material" => f(&[], &[], 3),
         _ => None,
     }
 }
@@ -1504,7 +1519,7 @@ fn run_vtdb(args: &[String]) -> Result<ExitCode, String> {
     }
     let Some(spec) = vtdb_flags(sub) else {
         eprint!(
-            "camcarve-vault: 'vtdb {sub}' is not a command; try tree, show, set, add, copy, remove, move, add-folder, remove-folder, move-folder, add-cutting or remove-cutting\n\n{USAGE}"
+            "camcarve-vault: 'vtdb {sub}' is not a command; try tree, show, set, add, copy, remove, move, add-folder, remove-folder, move-folder, add-cutting, remove-cutting, machines, machine, set-machine, remove-machine, materials, add-material, rename-material or remove-material\n\n{USAGE}"
         );
         return Ok(ExitCode::from(2));
     };
@@ -1553,8 +1568,86 @@ fn run_vtdb(args: &[String]) -> Result<ExitCode, String> {
         }
         "move" | "move-folder" => cmd_vtdb_move(&mut db, &cli, sub == "move-folder"),
         "add-cutting" => cmd_vtdb_add_cutting(&mut db, &cli),
-        _ => cmd_vtdb_remove_cutting(&mut db, &cli),
+        "remove-cutting" => cmd_vtdb_remove_cutting(&mut db, &cli),
+        _ => cmd_vtdb_machines_materials(&mut db, sub, &cli),
     }
+}
+
+fn cmd_vtdb_machines_materials(db: &mut Vtdb, sub: &str, cli: &Cli) -> Result<ExitCode, String> {
+    let second = || cli.positionals.get(1).map(String::as_str);
+    let which_machine = "which machine? give its name or id (`vtdb machines` lists them)";
+    let which_material = "which material? give its name or id (`vtdb materials` lists them)";
+    match sub {
+        "machines" | "materials" => {
+            let table = &sub[..sub.len() - 1];
+            let all = if table == "machine" { db.machines()? } else { db.materials()? };
+            let uses = db.uses(table)?;
+            if cli.has("json") {
+                let list: Vec<serde_json::Value> = all
+                    .iter()
+                    .map(|n| serde_json::json!({ "id": n.id, "name": n.name, "cutting_rows": uses.get(&n.id).copied().unwrap_or(0) }))
+                    .collect();
+                return json_out(&list);
+            }
+            if all.is_empty() {
+                println!("no {sub}");
+            }
+            for n in &all {
+                let used = uses.get(&n.id).copied().unwrap_or(0);
+                println!("{}  [{}]  {used} cutting row{}", n.name, &n.id[..n.id.len().min(8)], if used == 1 { "" } else { "s" });
+            }
+        }
+        "machine" => {
+            let row = db.machine(second().ok_or(which_machine)?)?;
+            for (col, v) in &row.0 {
+                println!("  {col:<28} {}", if v.is_null() { String::new() } else { v.to_string() });
+            }
+        }
+        "set-machine" => {
+            let m = db.find_machine(second().ok_or(which_machine)?)?;
+            let changes = column_values(cli, 2)?;
+            if changes.is_empty() {
+                return Err("nothing to change: give COLUMN=VALUE after the machine, such as name=\"Shop Router\"".into());
+            }
+            let report = db.set(&Target::Machine(m.id), &changes)?;
+            report_backup(&report.backup);
+            if report.changed.is_empty() {
+                println!("no change: '{}' already had those values", m.name);
+            }
+            for c in &report.changed {
+                let show = |v: &camcarve_vault::vtdb::Cell| if v.is_null() { "(none)".to_string() } else { v.to_string() };
+                println!("{}: {} {} → {}", m.name, c.column, show(&c.before), show(&c.after));
+            }
+        }
+        "remove-machine" => {
+            let (name, backup) = db.remove_machine(second().ok_or(which_machine)?)?;
+            report_backup(&backup);
+            println!("removed the machine '{name}'");
+        }
+        "add-material" => {
+            let name = second().ok_or("what is it called? give the new material's name")?;
+            let (_, backup) = db.add_material(name)?;
+            report_backup(&backup);
+            println!("added the material '{name}'; give tools cutting data for it with add-cutting --material \"{name}\"");
+        }
+        "rename-material" => {
+            let m = db.find_material(second().ok_or(which_material)?)?;
+            let name = cli.positionals.get(2).ok_or("what should it be called? give the new name after the material")?;
+            let report = db.set(&Target::Material(m.id), &[("name".to_string(), name.clone())])?;
+            report_backup(&report.backup);
+            if report.changed.is_empty() {
+                println!("no change: it is already called '{name}'");
+            } else {
+                println!("renamed the material '{}' to '{name}'", m.name);
+            }
+        }
+        _ => {
+            let (name, backup) = db.remove_material(second().ok_or(which_material)?)?;
+            report_backup(&backup);
+            println!("removed the material '{name}'");
+        }
+    }
+    Ok(ExitCode::SUCCESS)
 }
 
 fn report_backup(backup: &Option<PathBuf>) {

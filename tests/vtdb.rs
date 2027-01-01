@@ -571,3 +571,91 @@ fn name_templates_are_shown_filled_in() {
     drop(db);
     assert_eq!(sql_one::<String>(&path, "SELECT name_format FROM tool_geometry WHERE id = 'geo-loose'"), "{Tool Type} ({Diameter|F}{Units Short})");
 }
+
+#[test]
+fn materials_are_added_renamed_and_removed_when_unused() {
+    let path = fixture("materials");
+    let mut db = Vtdb::open(&path).unwrap();
+    let names = |db: &Vtdb| db.materials().unwrap().into_iter().map(|m| m.name).collect::<Vec<_>>();
+    let (id, backup) = db.add_material("Baltic Birch").unwrap();
+    assert!(backup.is_some(), "the day's first change backs up");
+    assert_eq!(id.len(), 36, "a Vectric-style UUID");
+    assert_eq!(names(&db), ["Baltic Birch", "MDF", "Oak"]);
+    assert_eq!(db.uses("material").unwrap().get("mat-oak"), Some(&1));
+
+    // Names are checked ignoring case, and can't be blank or padded.
+    for (bad, why) in [("oak", "already a material called 'Oak'"), ("  ", "can't be blank"), (" Pine", "starts or ends with a space")] {
+        assert!(db.add_material(bad).unwrap_err().contains(why), "{bad:?}");
+    }
+    let r = db.set(&Target::Material(id.clone()), &kv(&[("name", "Birch Ply")])).unwrap();
+    assert_eq!(r.changed.len(), 1);
+    assert!(db.set(&Target::Material(id.clone()), &kv(&[("name", "mdf")])).unwrap_err().contains("already a material called 'MDF'"));
+    // Renaming to itself in another case is allowed: the other name is its own.
+    db.set(&Target::Material("mat-oak".into()), &kv(&[("name", "OAK")])).unwrap();
+    assert_eq!(db.find_material("oak").unwrap().id, "mat-oak");
+
+    // A material cutting rows use stays; an unused one goes.
+    let e = db.remove_material("OAK").unwrap_err();
+    assert!(e.contains("'OAK' has 1 cutting row: remove them first"), "{e}");
+    assert_eq!(db.remove_material("Birch Ply").unwrap().0, "Birch Ply");
+    assert_eq!(names(&db), ["MDF", "OAK"]);
+    drop(db);
+    assert_tidy(&path);
+}
+
+#[test]
+fn machines_are_edited_and_removed_when_unused() {
+    let path = fixture("machines");
+    Connection::open(&path).unwrap().execute("INSERT INTO machine (id, name, dimensions_units) VALUES ('mach-2', 'Old Router', 0)", []).unwrap();
+    let mut db = Vtdb::open(&path).unwrap();
+    let r = db.set(&Target::Machine("mach-1".into()), &kv(&[("name", "Big Router"), ("max_width", "60"), ("make", "")])).unwrap();
+    assert_eq!(r.changed.len(), 3);
+    let m = db.machine("big router").unwrap();
+    assert_eq!(m.get("max_width").to_string(), "60");
+    assert!(m.get("make").is_null(), "an empty value clears it");
+    assert!(db.set(&Target::Machine("mach-2".into()), &kv(&[("name", "BIG ROUTER")])).unwrap_err().contains("already a machine called"));
+    assert!(db.set(&Target::Machine("mach-2".into()), &kv(&[("id", "x")])).unwrap_err().contains("can't be edited"));
+    assert_eq!(db.uses("machine").unwrap().get("mach-1"), Some(&3));
+    assert!(db.remove_machine("Big Router").unwrap_err().contains("has 3 cutting rows"));
+    assert_eq!(db.remove_machine("Old Router").unwrap().0, "Old Router");
+    assert_eq!(db.machines().unwrap().len(), 1);
+    drop(db);
+    assert_tidy(&path);
+}
+
+#[test]
+fn cli_machines_and_materials() {
+    let path = fixture("cli-mm");
+    let f = path.to_str().unwrap();
+    let run = |args: &[&str]| {
+        let mut all = vec!["vtdb"];
+        all.extend_from_slice(args);
+        cli(&all)
+    };
+    let (ok, out, _) = run(&["machines", f]);
+    assert!(ok && out.contains("Shop Router  [mach-1]  3 cutting rows"), "{out}");
+    let (ok, out, _) = run(&["materials", f]);
+    assert!(ok && out.contains("Oak  [mat-oak]  1 cutting row\n"), "{out}");
+    let (ok, out, err) = run(&["add-material", f, "Walnut"]);
+    assert!(ok && out.contains("added the material 'Walnut'; give tools cutting data for it with add-cutting"), "{out}{err}");
+    let (ok, out, _) = run(&["rename-material", f, "walnut", "Black Walnut"]);
+    assert!(ok && out.contains("renamed the material 'Walnut' to 'Black Walnut'"), "{out}");
+    let (ok, out, _) = run(&["set-machine", f, "Shop Router", "model=R3"]);
+    assert!(ok && out.contains("Shop Router: model R2 → R3"), "{out}");
+    let (ok, out, _) = run(&["machine", f, "mach-1"]);
+    assert!(ok && out.contains("model") && out.contains("R3"), "{out}");
+    let (ok, out, _) = run(&["remove-material", f, "Black Walnut"]);
+    assert!(ok && out.contains("removed the material 'Black Walnut'"), "{out}");
+    for (args, why) in [
+        (vec!["remove-material", f, "Oak"], "has 1 cutting row"),
+        (vec!["remove-machine", f, "Shop Router"], "has 3 cutting rows"),
+        (vec!["rename-material", f, "Oak"], "what should it be called"),
+        (vec!["set-machine", f, "Shop Router"], "nothing to change"),
+        (vec!["add-material", f, "mdf"], "already a material called 'MDF'"),
+        (vec!["machine", f, "Lathe"], "no machine 'Lathe'"),
+    ] {
+        let (ok, _, err) = run(&args);
+        assert!(!ok && err.contains(why), "{args:?}: {err}");
+    }
+    assert_tidy(&path);
+}
