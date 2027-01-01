@@ -271,6 +271,10 @@ camcarve-vault vtdb copy MyTools.vtdb 74f3 --name "Uptown Jenny (spare)"
 camcarve-vault vtdb remove-cutting MyTools.vtdb 74f3 --material Hardwood
 camcarve-vault vtdb remove MyTools.vtdb 6fe5
 camcarve-vault vtdb remove-folder MyTools.vtdb "MyTools/Spare"
+
+camcarve-vault vtdb move MyTools.vtdb 74f3 --folder "MyTools/Ball Nose" --position 1
+camcarve-vault vtdb move MyTools.vtdb 74f3 --after ef03
+camcarve-vault vtdb move-folder MyTools.vtdb "MyTools/Surfacing" --before "MyTools/End Mills"
 ```
 
 A new tool starts with no cutting data. `add-cutting` gives it a row for a material (or `any`,
@@ -278,7 +282,10 @@ the machine-wide row), on the database's only machine or the one named with `--m
 starts empty in the tool's units (inches and in/min, or mm and mm/min), or as a copy of another
 of its rows with `--copy-from`. A copy brings all of a tool's cutting data, and its drill bank,
 under new ids. Removing a tool removes its cutting data and drill bank; a folder is removed only
-when empty. Machines and materials must already be in the database. `tool_type`, `units` and
+when empty. `move` and `move-folder` put a tool or a folder (with everything in it) into a
+folder, at its end or at `--position N` (1 the first), or `--before` / `--after` a tool or a folder;
+a folder can't go inside itself, and a tool in no folder is given a place. Machines and materials
+must already be in the database. `tool_type`, `units` and
 `rate_units` take words as well as Vectric's codes (`end mill`, `v bit`, `in`, `mm/min`, …).
 
 ### In the browser
@@ -287,13 +294,16 @@ when empty. Machines and materials must already be in the database. `tool_type`,
 folder's `.vtdb` files, each as Vectric's own tree of folders and tools beside an editor.
 
 - A tool shows the fields Vectric's own form shows for its type (a V-bit's angle and flat
-  diameter; a tapered ball nose's side angle, which is half the included angle Vectric stores, and
-  tip radius; …), in its units, and its cutting data one row at a
+  diameter; an engraving tool's or tapered ball nose's side angle, which is half the included angle
+  Vectric stores, as Aspire shows it; …), in its units, and its cutting data one row at a
   time: a material's, or the machine-wide row with the tool number. The stepover and clearance
   stepover can be typed as a percentage of the diameter, and the chip load is worked out as Aspire does. **All fields**
   shows every column Vectric keeps, as stored.
 - **Save** writes every change to the tool in one transaction, behind the day's backup; a refused
   value names the field and changes nothing. Leaving a tool with unsaved changes asks first.
+- Drag a tool or a folder in the tree to move it: on a tool, the top half drops before it and the
+  bottom half after; on a folder, the edges drop beside it and the middle into it. **↑** / **↓**
+  move the selected tool or folder one place in its folder, and **Move…** to any folder.
 - **＋ Tool** and **＋ Folder** add to the selected folder (or the selected tool's); a tool has
   **Copy…** and **Remove…**, a folder can be renamed, and removed when empty. **Add cutting
   data…** starts a row empty in the tool's units or as a copy of any of its rows.

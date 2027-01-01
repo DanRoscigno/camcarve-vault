@@ -214,6 +214,19 @@ pub struct Added {
     pub backup: Option<PathBuf>,
 }
 
+/// Where a move puts an entry.
+#[derive(Debug, Clone, PartialEq)]
+pub enum Dest {
+    /// At the end of a folder (None: the top).
+    End(Option<String>),
+    /// At a place in a folder, 0 the first; past the end is the end.
+    At(Option<String>, i64),
+    /// Just before another entry, in its folder.
+    Before(String),
+    /// Just after another entry, in its folder.
+    After(String),
+}
+
 /// What a write changes: one geometry row, or one cutting-data row.
 #[derive(Debug, Clone, PartialEq)]
 pub enum Target {
@@ -851,6 +864,39 @@ impl Vtdb {
         Ok(Added { geometry, entry: Some(entry), backup })
     }
 
+    /// Move a tool to `dest`. A tool in no folder is given a tree entry there.
+    pub fn move_tool(&mut self, key: &str, dest: &Dest) -> Result<Option<PathBuf>, String> {
+        let tool = self.find(key)?;
+        match tool.entry {
+            Some(e) => self.move_entry(&e, dest),
+            None => {
+                let entry = new_uuid()?;
+                let geometry = tool.geometry.clone();
+                let dest = dest.clone();
+                let ((), backup) = self.write(|tx| {
+                    // Placed at the end of the top first, then moved like any other entry.
+                    let order = next_order(tx, None)?;
+                    insert_entry(tx, &entry, None, order, &geometry)?;
+                    move_entry_tx(tx, &entry, &dest)
+                })?;
+                Ok(backup)
+            }
+        }
+    }
+
+    /// Move a folder (by id or path) to `dest`, with everything in it.
+    pub fn move_folder(&mut self, spec: &str, dest: &Dest) -> Result<Option<PathBuf>, String> {
+        let id = self.find_folder(spec)?.ok_or("the top of the tree can't be moved")?;
+        self.move_entry(&id, dest)
+    }
+
+    fn move_entry(&mut self, entry: &str, dest: &Dest) -> Result<Option<PathBuf>, String> {
+        let entry = entry.to_string();
+        let dest = dest.clone();
+        let ((), backup) = self.write(|tx| move_entry_tx(tx, &entry, &dest))?;
+        Ok(backup)
+    }
+
     /// Remove a tool: its tree entry, geometry, cutting data and drill bank.
     pub fn remove_tool(&mut self, key: &str) -> Result<Option<PathBuf>, String> {
         let tool = self.tool(key)?;
@@ -1132,16 +1178,89 @@ fn next_order(conn: &Connection, parent: Option<&str>) -> Result<i64, String> {
     .map_err(sql_err)
 }
 
-/// Move a folder's entries from `order` on one place down, to free `order`. Done in two steps
-/// (through negative numbers) so no two entries ever share a place on the way.
-fn make_room(conn: &Connection, parent: Option<&str>, order: i64) -> Result<(), String> {
+/// Move a folder's entries from `order` on by `delta` places (+1 to open a place, -1 to close
+/// one), all but `except`. Done in two steps, through negative numbers, so no two entries ever
+/// share a place on the way.
+fn shift(conn: &Connection, parent: Option<&str>, from: i64, delta: i64, except: Option<&str>) -> Result<(), String> {
     let p = parent_value(parent);
+    let except = except.map_or(SqlValue::Null, |e| SqlValue::Text(e.to_string()));
     exec(
         conn,
-        "UPDATE tool_tree_entry SET sibling_order = -(sibling_order + 1) WHERE parent_group_id IS ?1 AND sibling_order >= ?2",
-        &[p.clone(), SqlValue::Integer(order)],
+        "UPDATE tool_tree_entry SET sibling_order = -(sibling_order + ?3) WHERE parent_group_id IS ?1 AND sibling_order >= ?2 AND id IS NOT ?4",
+        &[p.clone(), SqlValue::Integer(from), SqlValue::Integer(delta), except],
     )?;
     exec(conn, "UPDATE tool_tree_entry SET sibling_order = -sibling_order WHERE parent_group_id IS ?1 AND sibling_order < 0", &[p])?;
+    Ok(())
+}
+
+/// Free the place `order` in a folder.
+fn make_room(conn: &Connection, parent: Option<&str>, order: i64) -> Result<(), String> {
+    shift(conn, parent, order, 1, None)
+}
+
+/// An entry's folder and place.
+fn place_of(conn: &Connection, id: &str) -> Result<(Option<String>, i64, bool), String> {
+    conn.query_row("SELECT parent_group_id, sibling_order, tool_geometry_id IS NULL FROM tool_tree_entry WHERE id = ?1", [id], |r| {
+        Ok((r.get::<_, Option<String>>(0)?.filter(|p| !p.is_empty()), r.get(1)?, r.get(2)?))
+    })
+    .optional()
+    .map_err(sql_err)?
+    .ok_or_else(|| format!("no tree entry '{id}' in this database"))
+}
+
+/// Move an entry: out of its folder (closing the gap) and into its new place (opening one).
+fn move_entry_tx(conn: &Connection, id: &str, dest: &Dest) -> Result<(), String> {
+    let (old_parent, old_order, _) = place_of(conn, id)?;
+    // The new folder, and the place there counted without the entry being moved.
+    let without = |parent: &Option<String>, order: i64| if *parent == old_parent && old_order < order { order - 1 } else { order };
+    let (parent, index) = match dest {
+        Dest::End(p) | Dest::At(p, _) => {
+            if let Some(p) = p {
+                let (_, _, is_folder) = place_of(conn, p)?;
+                if !is_folder {
+                    return Err("a tool can't hold other entries; move it into a folder".into());
+                }
+            }
+            let count: i64 = conn
+                .query_row("SELECT COUNT(*) FROM tool_tree_entry WHERE parent_group_id IS ?1 AND id IS NOT ?2", rusqlite::params![p, id], |r| {
+                    r.get(0)
+                })
+                .map_err(sql_err)?;
+            let at = match dest {
+                Dest::At(_, i) => (*i).clamp(0, count),
+                _ => count,
+            };
+            (p.clone(), at)
+        }
+        Dest::Before(other) | Dest::After(other) => {
+            if other == id {
+                return Err("an entry can't be moved next to itself".into());
+            }
+            let (p, o, _) = place_of(conn, other)?;
+            let o = without(&p, o);
+            (p, if matches!(dest, Dest::After(_)) { o + 1 } else { o })
+        }
+    };
+    // A folder can't go into itself or anything inside it.
+    let mut up = parent.clone();
+    let mut steps = 0;
+    while let Some(p) = up {
+        if p == id {
+            return Err("a folder can't be moved into itself or a folder inside it".into());
+        }
+        steps += 1;
+        if steps > 10_000 {
+            return Err("the tool tree loops".into());
+        }
+        up = place_of(conn, &p)?.0;
+    }
+    shift(conn, old_parent.as_deref(), old_order + 1, -1, Some(id))?;
+    shift(conn, parent.as_deref(), index, 1, Some(id))?;
+    exec(
+        conn,
+        "UPDATE tool_tree_entry SET parent_group_id = ?1, sibling_order = ?2 WHERE id = ?3",
+        &[parent_value(parent.as_deref()), SqlValue::Integer(index), SqlValue::Text(id.to_string())],
+    )?;
     Ok(())
 }
 
@@ -1180,14 +1299,7 @@ fn remove_entry(conn: &Connection, id: &str) -> Result<(), String> {
         .query_row("SELECT parent_group_id, sibling_order FROM tool_tree_entry WHERE id = ?1", [id], |r| Ok((r.get(0)?, r.get(1)?)))
         .map_err(sql_err)?;
     exec(conn, "DELETE FROM tool_tree_entry WHERE id = ?1", &[SqlValue::Text(id.to_string())])?;
-    let p = parent_value(parent.as_deref());
-    exec(
-        conn,
-        "UPDATE tool_tree_entry SET sibling_order = -(sibling_order - 1) WHERE parent_group_id IS ?1 AND sibling_order > ?2",
-        &[p.clone(), SqlValue::Integer(order)],
-    )?;
-    exec(conn, "UPDATE tool_tree_entry SET sibling_order = -sibling_order WHERE parent_group_id IS ?1 AND sibling_order < 0", &[p])?;
-    Ok(())
+    shift(conn, parent.as_deref(), order + 1, -1, None)
 }
 
 /// Remove an entity and its cutting data, unless another entity shares that cutting data.

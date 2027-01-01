@@ -71,6 +71,9 @@
 //!   POST   /api/vtdb/NAME/remove       {"id"}
 //!   POST   /api/vtdb/NAME/add-folder   {"parent": ID|null, "name"}            -> {"id"}
 //!   POST   /api/vtdb/NAME/remove-folder {"id"}
+//!   POST   /api/vtdb/NAME/move         {"kind": tool|folder, "id", and "parent": ID|null with
+//!                                      "position"? (0 the first; else the end), or "before" /
+//!                                      "after": ENTRY}
 //!   POST   /api/vtdb/NAME/add-cutting  {"id", "machine", "material": ID|null, "from"?: ID|null,
 //!                                      "from_row"?: ENTITY, "changes"?}  a copy of a material's row
 //!                                      on that machine, or of any of the tool's rows
@@ -1249,6 +1252,20 @@ struct VtdbId {
 }
 
 #[derive(Deserialize)]
+struct VtdbMove {
+    /// tool (id: its geometry id) or folder (id: its entry id).
+    kind: String,
+    id: String,
+    /// A folder's id, or null for the top; with `position` (0 the first), else at its end.
+    #[serde(default)]
+    parent: Option<serde_json::Value>,
+    position: Option<i64>,
+    /// Or next to another tree entry, by its id.
+    before: Option<String>,
+    after: Option<String>,
+}
+
+#[derive(Deserialize)]
 struct VtdbFolder {
     parent: Option<String>,
     name: String,
@@ -1345,6 +1362,28 @@ fn vtdb_route(dir: &Path, req: &Request, segs: &[&str], if_match: Option<&str>) 
                     let b: VtdbFolder = body(req)?;
                     let (id, backup) = db.add_folder_in(b.parent.as_deref(), &b.name)?;
                     (serde_json::json!({ "id": id }), backup)
+                }
+                "move" => {
+                    use crate::vtdb::Dest;
+                    let b: VtdbMove = body(req)?;
+                    let dest = match (&b.before, &b.after) {
+                        (Some(e), None) => Dest::Before(e.clone()),
+                        (None, Some(e)) => Dest::After(e.clone()),
+                        (None, None) => {
+                            let parent = b.parent.as_ref().map(|v| null_or_id(v, "parent")).transpose()?.flatten();
+                            match b.position {
+                                Some(i) => Dest::At(parent, i),
+                                None => Dest::End(parent),
+                            }
+                        }
+                        _ => return Err("bad request: give before or after, not both".to_string().into()),
+                    };
+                    let backup = match b.kind.as_str() {
+                        "tool" => db.move_tool(&b.id, &dest)?,
+                        "folder" => db.move_folder(&b.id, &dest)?,
+                        other => return Err(format!("bad request: nothing of kind '{other}' moves").into()),
+                    };
+                    (serde_json::json!({}), backup)
                 }
                 "remove-folder" => {
                     let b: VtdbId = body(req)?;
