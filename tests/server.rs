@@ -1457,9 +1457,14 @@ fn vectric_page_and_api() {
 #[test]
 fn vectric_machines_and_materials_over_http() {
     let dir = vtdb_folder("vtdb-mm");
+    rusqlite::Connection::open(dir.join("Tools.vtdb"))
+        .unwrap()
+        .execute("INSERT INTO machine (id, name) VALUES ('mach-2', 'Second Router')", [])
+        .unwrap();
     let port = start(dir);
     let whole = get_json(port, "/api/vtdb/Tools.vtdb");
-    assert_eq!(whole["machine_rows"][0]["model"], "R2");
+    let shop = whole["machine_rows"].as_array().unwrap().iter().find(|m| m["id"] == "mach-1").unwrap();
+    assert_eq!(shop["model"], "R2");
     assert_eq!(whole["uses"]["machine"]["mach-1"], 3);
     assert_eq!(whole["uses"]["material"]["mat-oak"], 1);
     assert!(whole["columns"]["machine"].as_array().unwrap().iter().any(|c| c["name"] == "max_width" && c["editable"] == true));
@@ -1476,6 +1481,19 @@ fn vectric_machines_and_materials_over_http() {
     assert!(status == 400 && reply["error"].as_str().unwrap().contains("cutting rows"), "{reply}");
     let (status, _) = req_with(port, "POST", "/api/vtdb/Tools.vtdb/remove-material", "", &format!(r#"{{"id":"{id}"}}"#));
     assert_eq!(status, 200);
+    // Copying a machine's cutting data: a dry run, then the copy.
+    let copy = |body: &str| req_with(port, "POST", "/api/vtdb/Tools.vtdb/copy-cutting", "", body);
+    let (status, reply) = copy(r#"{"from":"mach-1","to":"mach-1","dry_run":true}"#);
+    assert!(status == 400 && reply["error"].as_str().unwrap().contains("both the machine"), "{reply}");
+    let (status, reply) = copy(r#"{"from":"mach-1","to":"mach-2","dry_run":true}"#);
+    assert!(status == 200 && reply["copied"] == 3 && reply["tools"] == 2, "{reply}");
+    assert_eq!(get_json(port, "/api/vtdb/Tools.vtdb")["uses"]["machine"]["mach-2"], serde_json::Value::Null, "a dry run writes nothing");
+    let (status, reply) = copy(r#"{"from":"mach-1","to":"mach-2","material":"any"}"#);
+    assert!(status == 200 && reply["copied"] == 1, "{reply}");
+    let (status, reply) = copy(r#"{"from":"mach-1","to":"mach-2","material":"all","replace":true}"#);
+    assert!(status == 200 && reply["copied"] == 2 && reply["replaced"] == 1, "{reply}");
+    assert_eq!(get_json(port, "/api/vtdb/Tools.vtdb")["uses"]["machine"]["mach-2"], 3);
+
     let whole = get_json(port, "/api/vtdb/Tools.vtdb");
     assert_eq!(whole["machines"][0]["name"], "Big Router");
     assert_eq!(whole["materials"].as_array().unwrap().len(), 2);

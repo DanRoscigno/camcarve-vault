@@ -73,6 +73,11 @@ Vectric tool databases (Aspire, VCarve 11 and 12), edited in place — close Asp
                                                          rename a machine (name=...) or change its
                                                          make, model, controller_type, max_width, ...
   camcarve-vault vtdb remove-machine FILE.vtdb MACHINE    remove a machine no cutting row uses
+  camcarve-vault vtdb copy-cutting FILE.vtdb --from MACHINE --to MACHINE [--material M|any]
+                           [--folder PATH] [--replace] [--dry-run]
+                                                         copy one machine's cutting data (tool numbers
+                                                         too) to another: rows it lacks are made; rows
+                                                         it has are kept, or overwritten with --replace
   camcarve-vault vtdb materials FILE.vtdb [--json]         the materials, with how many cutting rows each has
   camcarve-vault vtdb add-material FILE.vtdb NAME         add a material
   camcarve-vault vtdb rename-material FILE.vtdb MATERIAL NAME
@@ -1504,6 +1509,7 @@ fn vtdb_flags(sub: &str) -> Option<Flags> {
         "machine" | "remove-machine" | "add-material" | "remove-material" => f(&[], &[], 2),
         "set-machine" => f(&[], &[], 64),
         "rename-material" => f(&[], &[], 3),
+        "copy-cutting" => f(&["from", "to", "material", "folder"], &["replace", "dry-run"], 1),
         _ => None,
     }
 }
@@ -1519,7 +1525,7 @@ fn run_vtdb(args: &[String]) -> Result<ExitCode, String> {
     }
     let Some(spec) = vtdb_flags(sub) else {
         eprint!(
-            "camcarve-vault: 'vtdb {sub}' is not a command; try tree, show, set, add, copy, remove, move, add-folder, remove-folder, move-folder, add-cutting, remove-cutting, machines, machine, set-machine, remove-machine, materials, add-material, rename-material or remove-material\n\n{USAGE}"
+            "camcarve-vault: 'vtdb {sub}' is not a command; try tree, show, set, add, copy, remove, move, add-folder, remove-folder, move-folder, add-cutting, remove-cutting, copy-cutting, machines, machine, set-machine, remove-machine, materials, add-material, rename-material or remove-material\n\n{USAGE}"
         );
         return Ok(ExitCode::from(2));
     };
@@ -1569,8 +1575,42 @@ fn run_vtdb(args: &[String]) -> Result<ExitCode, String> {
         "move" | "move-folder" => cmd_vtdb_move(&mut db, &cli, sub == "move-folder"),
         "add-cutting" => cmd_vtdb_add_cutting(&mut db, &cli),
         "remove-cutting" => cmd_vtdb_remove_cutting(&mut db, &cli),
+        "copy-cutting" => cmd_vtdb_copy_cutting(&mut db, &cli),
         _ => cmd_vtdb_machines_materials(&mut db, sub, &cli),
     }
+}
+
+fn cmd_vtdb_copy_cutting(db: &mut Vtdb, cli: &Cli) -> Result<ExitCode, String> {
+    use camcarve_vault::vtdb::MaterialPick;
+    let from = cli.get_required("from", "copy from which machine? give --from MACHINE (`vtdb machines` lists them)")?;
+    let to = cli.get_required("to", "copy to which machine? give --to MACHINE (`vtdb machines` lists them)")?;
+    let material = match cli.get("material") {
+        None => MaterialPick::All,
+        Some(m) if m.eq_ignore_ascii_case("any") => MaterialPick::Any,
+        Some(m) => MaterialPick::One(m.to_string()),
+    };
+    let (dry, replace) = (cli.has("dry-run"), cli.has("replace"));
+    let r = db.copy_machine_cutting(from, to, &material, cli.get("folder"), replace, dry)?;
+    report_backup(&r.backup);
+    let (from, to) = (db.find_machine(from)?.name, db.find_machine(to)?.name);
+    let rows = |n: usize| format!("{n} cutting row{}", if n == 1 { "" } else { "s" });
+    let would = if dry { "would copy" } else { "copied" };
+    if r.copied + r.replaced + r.skipped == 0 {
+        println!("'{from}' has no cutting data {}to copy", if material == MaterialPick::All { "" } else { "for that material " });
+        return Ok(ExitCode::SUCCESS);
+    }
+    let mut line = format!("{would} {} from '{from}' to '{to}'", rows(r.copied));
+    if r.replaced > 0 {
+        line += &format!(", {} {}", if dry { "would overwrite" } else { "overwrote" }, rows(r.replaced));
+    }
+    println!("{line} ({} tool{})", r.tools, if r.tools == 1 { "" } else { "s" });
+    if r.skipped > 0 {
+        println!("kept {} '{to}' already had; overwrite them with --replace", rows(r.skipped));
+    }
+    if dry {
+        println!("nothing written: run it again without --dry-run");
+    }
+    Ok(ExitCode::SUCCESS)
 }
 
 fn cmd_vtdb_machines_materials(db: &mut Vtdb, sub: &str, cli: &Cli) -> Result<ExitCode, String> {

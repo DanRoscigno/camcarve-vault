@@ -276,6 +276,31 @@ impl Target {
     }
 }
 
+/// Which materials' rows `copy_machine_cutting` copies.
+#[derive(Debug, Clone, PartialEq)]
+pub enum MaterialPick {
+    All,
+    /// The machine-wide rows (no material), which hold the tool numbers.
+    Any,
+    /// One material, by name or id.
+    One(String),
+}
+
+/// What copying a machine's cutting data did, or (a dry run) would do.
+#[derive(Debug, Clone, Default, PartialEq, serde::Serialize)]
+pub struct CopyReport {
+    /// Rows made for the target machine.
+    pub copied: usize,
+    /// Rows the target had, overwritten (with replace).
+    pub replaced: usize,
+    /// Rows the target had, kept (without replace).
+    pub skipped: usize,
+    /// Tools that got a row copied or replaced.
+    pub tools: usize,
+    #[serde(skip)]
+    pub backup: Option<PathBuf>,
+}
+
 /// One column's change, before and after.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Changed {
@@ -1174,6 +1199,125 @@ impl Vtdb {
             )
         })?;
         Ok(Added { geometry, entry: None, backup })
+    }
+
+    /// Copy one machine's cutting rows to another: each tool's row for a material (or for any
+    /// material) that the target lacks is made as a copy, under new ids; one the target has is
+    /// kept, or overwritten with `replace`. `folder` limits it to the tools in a folder, at any
+    /// depth. A dry run counts without writing.
+    pub fn copy_machine_cutting(
+        &mut self,
+        from: &str,
+        to: &str,
+        material: &MaterialPick,
+        folder: Option<&str>,
+        replace: bool,
+        dry_run: bool,
+    ) -> Result<CopyReport, String> {
+        let from = self.find_named("machine", from)?;
+        let to = self.find_named("machine", to)?;
+        if from.id == to.id {
+            return Err(format!("'{}' is both the machine to copy from and the one to copy to", from.name));
+        }
+        let material_id: Option<Option<String>> = match material {
+            MaterialPick::All => None,
+            MaterialPick::Any => Some(None),
+            MaterialPick::One(m) => Some(Some(self.find_named("material", m)?.id)),
+        };
+        let within = match folder {
+            None => None,
+            Some(f) => Some(self.geometries_under(self.find_folder(f)?)?),
+        };
+        // (geometry, material) -> cutting row id, for each machine.
+        let rows_of = |machine: &str| -> Result<Vec<(String, Option<String>, String)>, String> {
+            let mut st = self
+                .conn
+                .prepare("SELECT tool_geometry_id, material_id, tool_cutting_data_id FROM tool_entity WHERE machine_id = ?1 ORDER BY rowid")
+                .map_err(sql_err)?;
+            let rows = st.query_map([machine], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?))).map_err(sql_err)?;
+            rows.collect::<Result<_, _>>().map_err(sql_err)
+        };
+        let target: BTreeMap<(String, Option<String>), String> = rows_of(&to.id)?.into_iter().map(|(g, m, c)| ((g, m), c)).collect();
+        let mut plan: Vec<(String, Option<String>, String, Option<String>)> = Vec::new(); // geometry, material, source row, target row
+        for (g, m, c) in rows_of(&from.id)? {
+            if material_id.as_ref().is_some_and(|want| *want != m) || within.as_ref().is_some_and(|w| !w.contains(&g)) {
+                continue;
+            }
+            let there = target.get(&(g.clone(), m.clone())).cloned();
+            plan.push((g, m, c, there));
+        }
+        let mut report = CopyReport::default();
+        let mut tools = std::collections::HashSet::new();
+        for (g, _, _, there) in &plan {
+            match there {
+                None => report.copied += 1,
+                Some(_) if replace => report.replaced += 1,
+                Some(_) => {
+                    report.skipped += 1;
+                    continue;
+                }
+            }
+            tools.insert(g.clone());
+        }
+        report.tools = tools.len();
+        if dry_run || report.copied + report.replaced == 0 {
+            return Ok(report);
+        }
+        let to_id = to.id.clone();
+        let ((), backup) = self.write(|tx| {
+            let cols: Vec<String> = table_columns(tx, "tool_cutting_data")?.into_iter().filter(|c| c != "id").collect();
+            for (g, m, source, there) in &plan {
+                match there {
+                    None => {
+                        let cut = new_uuid()?;
+                        copy_row_as(tx, "tool_cutting_data", source, &cut, &[])?;
+                        insert_row(
+                            tx,
+                            "tool_entity",
+                            &[
+                                ("id", SqlValue::Text(new_uuid()?)),
+                                ("material_id", m.clone().map_or(SqlValue::Null, SqlValue::Text)),
+                                ("machine_id", SqlValue::Text(to_id.clone())),
+                                ("tool_geometry_id", SqlValue::Text(g.clone())),
+                                ("tool_cutting_data_id", SqlValue::Text(cut)),
+                            ],
+                        )?;
+                    }
+                    Some(row) if replace => {
+                        let sets: Vec<String> =
+                            cols.iter().map(|c| format!("{0} = (SELECT {0} FROM tool_cutting_data WHERE id = ?1)", ident(c))).collect();
+                        let sql = format!("UPDATE tool_cutting_data SET {} WHERE id = ?2", sets.join(", "));
+                        exec(tx, &sql, &[SqlValue::Text(source.clone()), SqlValue::Text(row.clone())])?;
+                    }
+                    Some(_) => {}
+                }
+            }
+            Ok(())
+        })?;
+        report.backup = backup;
+        Ok(report)
+    }
+
+    /// The geometries of the tools in a folder (None: the whole tree), at any depth.
+    fn geometries_under(&self, folder: Option<String>) -> Result<std::collections::HashSet<String>, String> {
+        let nodes = self.tree()?;
+        let Some(top) = folder else {
+            return Ok(nodes.iter().filter_map(|n| n.geometry.clone()).collect());
+        };
+        let mut inside: std::collections::HashSet<String> = [top].into();
+        // Parents come before children in no particular order: repeat until nothing is added.
+        loop {
+            let before = inside.len();
+            for n in &nodes {
+                if n.parent.as_ref().is_some_and(|p| inside.contains(p)) {
+                    inside.insert(n.id.clone());
+                }
+            }
+            if inside.len() == before {
+                break;
+            }
+        }
+        Ok(nodes.iter().filter(|n| inside.contains(&n.id)).filter_map(|n| n.geometry.clone()).collect())
     }
 
     /// Remove one cutting-data row of a tool, by its entity id.

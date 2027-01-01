@@ -113,6 +113,8 @@ dialog::backdrop { background: rgba(5, 8, 12, .65); }
 dialog h3 { margin: 0 0 14px; }
 dialog label { display: flex; flex-direction: column; gap: 5px; font-size: 13px; color: var(--dim); margin-bottom: 12px; }
 dialog p { color: var(--dim); margin: 0 0 14px; }
+dialog label.check { flex-direction: row; align-items: center; gap: 8px; color: var(--text); }
+dialog label.check input { width: auto; margin: 0; }
 /* The default (first) button is the one that goes ahead, so Enter does; it is shown last. */
 .dlgbtns { display: flex; flex-direction: row-reverse; justify-content: flex-start; gap: 8px; margin-top: 6px; }
 #toasts { position: fixed; right: 18px; bottom: 18px; display: flex; flex-direction: column; gap: 8px; z-index: 50; max-width: 440px; }
@@ -631,6 +633,7 @@ function renderSetup() {
     return `<div class="machine" data-machine="${esc(m.id)}">
       <div class="grid2">${MACHINE_FIELDS.map((f) => field(m, f)).join("")}</div>
       <div class="acts"><span class="uses">${usesText(n)}</span>
+        ${n && db.machines.length > 1 ? `<button data-copy-machine="${esc(m.id)}">Copy cutting data to…</button>` : ""}
         <button data-save-machine="${esc(m.id)}" disabled>Save</button>
         <button class="danger" data-remove-machine="${esc(m.id)}" ${n ? `disabled title="Tools have cutting data for it; remove those rows first"` : ""}>Remove</button></div>
     </div>`;
@@ -688,7 +691,10 @@ function renderSetup() {
     const nameOf = (list, id) => list.find((x) => x.id === id)?.name || "";
     try {
       if (b.id === "btnAddMaterial") return addMaterial();
-      if (d.saveMachine) {
+      if (d.copyMachine) {
+        await copyCuttingDialog(d.copyMachine);
+        return;
+      } else if (d.saveMachine) {
         const ch = machineChanges(d.saveMachine);
         if ("name" in ch) ch.name = ch.name.trim();
         await change("set", { table: "machine", id: d.saveMachine, changes: ch }, "Machine saved");
@@ -707,6 +713,42 @@ function renderSetup() {
       await refresh();
     } catch { /* reported */ }
   };
+}
+
+/// Copy one machine's cutting data to another: first a dry run, to say what would happen.
+async function copyCuttingDialog(fromId) {
+  const from = db.machines.find((m) => m.id === fromId);
+  const others = db.machines.filter((m) => m.id !== fromId).map((m) => [m.id, m.name]);
+  const materials = [["all", "All materials"], ["any", "Any material (the machine-wide rows, with tool numbers)"], ...db.materials.map((m) => [m.id, m.name])];
+  const folders = [["", "The whole database"], ...db.outline.filter((l) => l.kind === "folder").map((l) => [l.id, [...l.path, l.name].join(" / ")])];
+  const v = await ask(`Copy cutting data from "${from.name}"`, `
+    <label>To the machine<select name="to">${opts(others, others[0]?.[0])}</select></label>
+    <label>Materials<select name="material">${opts(materials, "all")}</select></label>
+    <label>Tools in<select name="folder">${opts(folders, "")}</select></label>
+    <label class="check"><input type="checkbox" name="replace"> Overwrite rows the other machine already has</label>`,
+    "Next…", "Rows the other machine lacks are made as copies, tool numbers included.");
+  if (!v) return;
+  const body = { from: fromId, to: v.to, material: v.material, folder: v.folder || null, replace: !!v.replace };
+  const toName = db.machines.find((m) => m.id === v.to).name;
+  const rows = (n) => `${n} cutting row${n === 1 ? "" : "s"}`;
+  try {
+    const dry = await api("POST", `${fileUrl()}/copy-cutting`, { ...body, dry_run: true });
+    if (dry.copied + dry.replaced === 0) {
+      toast(dry.skipped ? `Nothing to copy: "${toName}" already has all ${rows(dry.skipped)}` : "Nothing to copy", true);
+      return;
+    }
+    const parts = [`make ${rows(dry.copied)}`];
+    if (dry.replaced) parts.push(`overwrite ${rows(dry.replaced)}`);
+    let msg = `This will ${parts.join(" and ")} on "${toName}" (${dry.tools} tool${dry.tools === 1 ? "" : "s"}).`;
+    if (dry.skipped) msg += `\n${rows(dry.skipped)} it already has stay as they are.`;
+    if (!confirm(msg)) return;
+    const r = await change("copy-cutting", body);
+    toast(`Copied to "${toName}": ${rows(r.copied)} made${r.replaced ? `, ${rows(r.replaced)} overwritten` : ""}`);
+    await refresh();
+  } catch (e) {
+    if (e.status === 409) showBanner(e.message);
+    toast(e.message, true);
+  }
 }
 
 function renderTool() {
